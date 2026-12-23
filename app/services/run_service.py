@@ -1,0 +1,70 @@
+from typing import Any
+
+from redis.asyncio import Redis
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core.config import Settings
+from app.db.enums import RunStatus
+from app.db.models import CrawlRun
+from app.parser.config import load_sources
+from app.repositories.runs import RunRepository
+from app.repositories.sources import SourceRepository
+from app.services.event_bus import cancel_key
+
+
+class EnqueueError(RuntimeError):
+    pass
+
+
+async def sync_sources_from_config(session: AsyncSession, settings: Settings) -> dict[str, Any]:
+    configs = load_sources(settings.sources_config_path)
+    return await SourceRepository(session).sync_configs(configs)
+
+
+class RunService:
+    def __init__(
+        self,
+        session: AsyncSession,
+        settings: Settings,
+        *,
+        arq_pool: Any | None = None,
+        redis: Redis | None = None,
+    ) -> None:
+        self.session = session
+        self.settings = settings
+        self.arq_pool = arq_pool
+        self.redis = redis
+        self.runs = RunRepository(session)
+
+    async def create_run(
+        self,
+        *,
+        trigger: str = "manual",
+        source_keys: list[str] | None = None,
+    ) -> CrawlRun:
+        if self.arq_pool is None:
+            raise EnqueueError("Task queue is not configured")
+        params: dict[str, Any] = {}
+        if source_keys:
+            params["source_keys"] = source_keys
+        run = await self.runs.create(trigger=trigger, params=params)
+        try:
+            await self.arq_pool.enqueue_job(
+                "run_parser_job",
+                run.id,
+                _job_id=f"run-{run.id}",
+            )
+        except Exception as exc:
+            await self.runs.finish(
+                run.id,
+                status=RunStatus.FAILED,
+                error_message=f"Failed to enqueue task: {exc}",
+            )
+            raise EnqueueError(str(exc)) from exc
+        return run
+
+    async def cancel_run(self, run_id: int) -> CrawlRun | None:
+        run = await self.runs.request_cancel(run_id)
+        if run is not None and self.redis is not None:
+            await self.redis.set(cancel_key(run_id), "1", ex=86400)
+        return run

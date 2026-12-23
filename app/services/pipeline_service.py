@@ -1,0 +1,620 @@
+import asyncio
+import logging
+from collections import deque
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlsplit
+
+from redis.asyncio import Redis
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from app.core.config import Settings
+from app.core.exceptions import FetchError
+from app.db.enums import FetchMode, LogLevel, RunStatus
+from app.db.models import Item, Page
+from app.parser.config import SourceConfig, load_keywords, load_sources
+from app.parser.dedupe.dedupe import DedupeTracker
+from app.parser.discovery.links import LinkFilter, extract_links
+from app.parser.extract.generic import extract_items
+from app.parser.fetch.browser_fetcher import BrowserFetcher
+from app.parser.fetch.cache import RawHtmlCache
+from app.parser.fetch.detection import page_needs_browser
+from app.parser.fetch.http_fetcher import HttpFetcher
+from app.parser.fetch.rate_limit import DomainRateLimiter
+from app.parser.fetch.robots import RobotsPolicy
+from app.parser.filter.keywords import KeywordMatcher
+from app.parser.models import ExtractedItem
+from app.parser.normalize import (
+    canonicalize_url,
+    clean_text,
+    extract_emails,
+    extract_phones,
+    normalize_article,
+    normalize_phone,
+    root_domain,
+)
+from app.repositories.items import ItemRepository
+from app.repositories.logs import LogRepository
+from app.repositories.pages import PageRepository
+from app.repositories.runs import RunRepository
+from app.repositories.sources import SourceRepository
+from app.services.event_bus import EventBus, cancel_key
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass
+class _Outcome:
+    requested_url: str
+    depth: int = 0
+    final_url: str | None = None
+    status_code: int | None = None
+    fetch_mode: str = "http"
+    items: list[ExtractedItem] = field(default_factory=list)
+    links: list[str] = field(default_factory=list)
+    raw_path: str | None = None
+    content_hash: str | None = None
+    error: str | None = None
+    skipped: bool = False
+    warnings: list[str] = field(default_factory=list)
+
+
+class PipelineService:
+    def __init__(
+        self,
+        run_id: int,
+        session_factory: async_sessionmaker[AsyncSession],
+        redis: Redis,
+        settings: Settings,
+    ) -> None:
+        self.run_id = run_id
+        self.session_factory = session_factory
+        self.redis = redis
+        self.settings = settings
+        self.events = EventBus(redis)
+
+        self._http: HttpFetcher | None = None
+        self._browser: BrowserFetcher | None = None
+        self._robots: RobotsPolicy | None = None
+        self._cache: RawHtmlCache | None = None
+        self._limiter = DomainRateLimiter()
+        self._browser_hosts: set[str] = set()
+
+        self._pages = 0
+        self._items = 0
+        self._errors = 0
+
+    # ------------------------------------------------------------------ public
+    async def run(self) -> None:
+        self._setup_clients()
+        try:
+            await self._execute()
+        except Exception as exc:
+            logger.exception("Run %s failed", self.run_id)
+            await self._safe_log(LogLevel.ERROR, f"Run failed: {exc}")
+            await self._finish(RunStatus.FAILED, error_message=str(exc))
+        finally:
+            await self._cleanup()
+
+    # ------------------------------------------------------------------ setup
+    def _setup_clients(self) -> None:
+        self._http = HttpFetcher(
+            timeout=self.settings.request_timeout_seconds,
+            retries=self.settings.http_retries,
+        )
+        self._browser = BrowserFetcher(
+            timeout_seconds=max(30.0, self.settings.request_timeout_seconds * 1.5),
+            concurrency=self.settings.playwright_concurrency,
+        )
+        self._robots = RobotsPolicy()
+        self._cache = RawHtmlCache(
+            Path(self.settings.data_dir) / "raw",
+            enabled=self.settings.raw_cache_enabled,
+        )
+
+    async def _cleanup(self) -> None:
+        for client in (self._http, self._robots, self._browser):
+            if client is None:
+                continue
+            try:
+                await client.close()
+            except Exception:
+                logger.exception("Failed to close client")
+
+    # ------------------------------------------------------------------ execution
+    async def _execute(self) -> None:
+        async with self.session_factory() as session:
+            runs = RunRepository(session)
+            run = await runs.get(self.run_id)
+            if run is None:
+                logger.warning("Run %s not found", self.run_id)
+                return
+            self._pages = run.pages_processed
+            self._items = run.items_found
+            self._errors = run.errors_count
+            if run.cancel_requested:
+                await runs.finish(self.run_id, RunStatus.CANCELLED)
+                await self.events.publish(
+                    self.run_id,
+                    "status",
+                    {"status": RunStatus.CANCELLED.value},
+                )
+                return
+
+            await runs.mark_running(self.run_id)
+            await self.events.publish(
+                self.run_id,
+                "status",
+                {
+                    "status": RunStatus.RUNNING.value,
+                    "pages_processed": self._pages,
+                    "items_found": self._items,
+                    "errors_count": self._errors,
+                },
+            )
+            await self._log(LogLevel.INFO, "Запуск парсера начат")
+
+            configs = load_sources(self.settings.sources_config_path)
+            sources_map = await SourceRepository(session).sync_configs(configs)
+            requested_keys = run.params.get("source_keys") if run.params else None
+            selected_configs = [
+                config
+                for config in configs
+                if config.enabled
+                and sources_map.get(config.key) is not None
+                and sources_map[config.key].enabled
+                and (not requested_keys or config.key in requested_keys)
+            ]
+            source_ids = {key: source.id for key, source in sources_map.items()}
+
+        if not selected_configs:
+            await self._log(LogLevel.WARNING, "Нет включённых источников для обхода")
+            await self._finish(RunStatus.COMPLETED)
+            return
+
+        keyword_config = load_keywords(self.settings.keywords_config_path)
+        matcher = KeywordMatcher.from_config(keyword_config)
+
+        cancelled = False
+        for config in selected_configs:
+            if await self._is_cancelled():
+                cancelled = True
+                break
+            await self.events.publish(
+                self.run_id,
+                "stage",
+                {"stage": "source", "source_key": config.key, "status": "started"},
+            )
+            await self._log(LogLevel.INFO, f"Источник: {config.name} ({config.base_url})")
+            try:
+                await self._process_source(config, source_ids[config.key], matcher)
+            except Exception as exc:
+                logger.exception("Source %s failed", config.key)
+                await self._log(
+                    LogLevel.ERROR,
+                    f"Ошибка источника {config.key}: {exc}",
+                )
+                await self._add_errors(1)
+            await self.events.publish(
+                self.run_id,
+                "stage",
+                {"stage": "source", "source_key": config.key, "status": "finished"},
+            )
+
+        if cancelled or await self._is_cancelled():
+            await self._log(LogLevel.INFO, "Запуск отменён")
+            await self._finish(RunStatus.CANCELLED)
+        else:
+            await self._log(LogLevel.INFO, "Обход завершён")
+            await self._finish(RunStatus.COMPLETED)
+
+    async def _process_source(
+        self,
+        config: SourceConfig,
+        source_id: int,
+        matcher: KeywordMatcher,
+    ) -> None:
+        max_pages = config.max_pages or self.settings.default_max_pages
+        max_depth = (
+            config.max_depth if config.max_depth is not None else self.settings.default_max_depth
+        )
+        delay = (
+            config.delay_seconds
+            if config.delay_seconds is not None
+            else self.settings.default_delay_seconds
+        )
+        concurrency = max(1, self.settings.max_concurrent_fetches)
+
+        link_filter = LinkFilter(
+            config.base_url,
+            config.start_urls,
+            config.include_patterns,
+            config.exclude_patterns,
+            config.product_link_patterns,
+        )
+        frontier: deque[tuple[str, int]] = deque()
+        queued: set[str] = set()
+        for raw_url in config.start_urls:
+            canonical = canonicalize_url(raw_url, config.base_url)
+            if canonical and canonical not in queued:
+                queued.add(canonical)
+                frontier.append((canonical, 0))
+        if not frontier:
+            await self._log(LogLevel.WARNING, f"Источник {config.key}: нет стартовых URL")
+            return
+
+        dedupe = DedupeTracker()
+        attempted = 0
+        while frontier and attempted < max_pages:
+            if await self._is_cancelled():
+                break
+            batch: list[tuple[str, int]] = []
+            while frontier and len(batch) < concurrency and attempted < max_pages:
+                batch.append(frontier.popleft())
+                attempted += 1
+            if not batch:
+                break
+
+            tasks = [self._fetch_and_analyze(url, depth, config, delay) for url, depth in batch]
+            results = await asyncio.gather(*tasks, return_exceptions=True)
+            outcomes: list[_Outcome] = []
+            for (url, depth), result in zip(batch, results, strict=False):
+                if isinstance(result, BaseException):
+                    outcomes.append(
+                        _Outcome(
+                            requested_url=url,
+                            depth=depth,
+                            error=f"{type(result).__name__}: {result}",
+                        )
+                    )
+                else:
+                    outcomes.append(result)
+
+            await self._persist_batch(outcomes, config, source_id, matcher, dedupe)
+
+            for outcome in outcomes:
+                if outcome.skipped or outcome.error:
+                    continue
+                next_depth = outcome.depth + 1
+                if next_depth > max_depth:
+                    continue
+                for link in outcome.links:
+                    if link in queued:
+                        continue
+                    if not link_filter.accept(link):
+                        continue
+                    queued.add(link)
+                    pair = (link, next_depth)
+                    if link_filter.is_product_link(link):
+                        frontier.appendleft(pair)
+                    else:
+                        frontier.append(pair)
+
+    async def _fetch_and_analyze(
+        self,
+        url: str,
+        depth: int,
+        config: SourceConfig,
+        delay: float,
+    ) -> _Outcome:
+        assert self._http is not None and self._browser is not None
+        assert self._robots is not None and self._cache is not None
+
+        if config.obey_robots and not await self._robots.is_allowed(url):
+            return _Outcome(requested_url=url, depth=depth, skipped=True)
+
+        outcome = _Outcome(requested_url=url, depth=depth)
+        try:
+            await self._limiter.wait(url, delay)
+            host = root_domain(urlsplit(url).netloc)
+            use_browser = config.mode == FetchMode.BROWSER.value or (
+                config.mode == FetchMode.AUTO.value and host in self._browser_hosts
+            )
+            result = None
+            try:
+                if use_browser:
+                    result = await self._browser.fetch(url)
+                else:
+                    result = await self._http.fetch(url)
+            except FetchError as exc:
+                if config.mode == FetchMode.AUTO.value and not use_browser:
+                    result = await self._browser.fetch(url)
+                    self._browser_hosts.add(host)
+                else:
+                    outcome.error = str(exc)
+                    return outcome
+
+            items = extract_items(result.html, result.final_url, config.selectors)
+            if (
+                config.mode == FetchMode.AUTO.value
+                and result.mode == FetchMode.HTTP.value
+                and (
+                    page_needs_browser(result.html, len(items))
+                    or (result.status_code in {403, 429, 503} and not items)
+                )
+            ):
+                try:
+                    browser_result = await self._browser.fetch(url)
+                    browser_items = extract_items(
+                        browser_result.html,
+                        browser_result.final_url,
+                        config.selectors,
+                    )
+                    if browser_result.status_code < 400 and (
+                        browser_items or len(browser_result.html) > len(result.html) * 1.2
+                    ):
+                        result = browser_result
+                        items = browser_items
+                        self._browser_hosts.add(host)
+                except FetchError as exc:
+                    outcome.warnings.append(f"Playwright fallback failed for {url}: {exc}")
+
+            outcome.final_url = result.final_url
+            outcome.status_code = result.status_code
+            outcome.fetch_mode = result.mode
+            outcome.items = items
+            outcome.links = extract_links(result.html, result.final_url)
+            if result.html:
+                if result.status_code < 400:
+                    raw_path, digest = await self._cache.save(result.html)
+                    outcome.raw_path = raw_path
+                    outcome.content_hash = digest
+                else:
+                    outcome.content_hash = self._cache.content_hash(result.html)
+            if result.status_code >= 400:
+                outcome.error = f"HTTP {result.status_code}"
+            return outcome
+        except Exception as exc:
+            logger.exception("Unexpected error while processing %s", url)
+            outcome.error = f"{type(exc).__name__}: {exc}"
+            return outcome
+
+    async def _persist_batch(
+        self,
+        outcomes: list[_Outcome],
+        config: SourceConfig,
+        source_id: int,
+        matcher: KeywordMatcher,
+        dedupe: DedupeTracker,
+    ) -> None:
+        pages_delta = 0
+        items_delta = 0
+        errors_delta = 0
+        messages: list[tuple[str, str]] = []
+
+        async with self.session_factory() as session:
+            runs = RunRepository(session)
+            pages = PageRepository(session)
+            items_repo = ItemRepository(session)
+
+            for outcome in outcomes:
+                for warning in outcome.warnings:
+                    messages.append((LogLevel.WARNING.value, warning))
+                if outcome.skipped:
+                    continue
+                if outcome.final_url is None:
+                    errors_delta += 1
+                    error_text = outcome.error or "unknown error"
+                    messages.append(
+                        (
+                            LogLevel.ERROR.value,
+                            f"Ошибка загрузки {outcome.requested_url}: {error_text}",
+                        )
+                    )
+                    continue
+
+                page = Page(
+                    run_id=self.run_id,
+                    source_id=source_id,
+                    url=outcome.requested_url,
+                    final_url=outcome.final_url,
+                    status_code=outcome.status_code,
+                    fetch_mode=outcome.fetch_mode,
+                    depth=outcome.depth,
+                    content_hash=outcome.content_hash,
+                    raw_path=outcome.raw_path,
+                    is_relevant=False,
+                )
+                await pages.add(page)
+                pages_delta += 1
+
+                if outcome.error:
+                    errors_delta += 1
+                    messages.append(
+                        (
+                            LogLevel.WARNING.value,
+                            f"Страница {outcome.requested_url}: {outcome.error}",
+                        )
+                    )
+                    continue
+
+                new_items: list[Item] = []
+                for extracted in outcome.items:
+                    item = self._build_item(extracted, page, source_id, matcher, dedupe)
+                    if item is not None:
+                        new_items.append(item)
+
+                if new_items:
+                    page.is_relevant = True
+                    await items_repo.bulk_add(new_items)
+                    items_delta += len(new_items)
+
+            await session.commit()
+            if pages_delta or items_delta or errors_delta:
+                await runs.add_stats(
+                    self.run_id,
+                    pages=pages_delta,
+                    items=items_delta,
+                    errors=errors_delta,
+                )
+
+        self._pages += pages_delta
+        self._items += items_delta
+        self._errors += errors_delta
+
+        for level, message in messages:
+            await self._log(level, message)
+
+        if pages_delta or items_delta or errors_delta:
+            await self.events.publish(
+                self.run_id,
+                "progress",
+                {
+                    "source_key": config.key,
+                    "pages_processed": self._pages,
+                    "items_found": self._items,
+                    "errors_count": self._errors,
+                },
+            )
+
+    def _build_item(
+        self,
+        extracted: ExtractedItem,
+        page: Page,
+        source_id: int,
+        matcher: KeywordMatcher,
+        dedupe: DedupeTracker,
+    ) -> Item | None:
+        name = clean_text(extracted.name) or None
+        article = normalize_article(extracted.article)
+        description = clean_text(extracted.description)
+        if len(description) > 5000:
+            description = description[:5000].rstrip() + "…"
+        description_value = description or None
+
+        characteristics: dict[str, str] = {}
+        for key, value in (extracted.characteristics or {}).items():
+            clean_key = clean_text(str(key)).rstrip(":")
+            clean_value = clean_text(str(value))
+            if clean_key and clean_value and len(clean_key) <= 120 and len(clean_value) <= 500:
+                characteristics[clean_key] = clean_value
+
+        emails = list(
+            dict.fromkeys(
+                email
+                for email in (
+                    *(extracted.emails or []),
+                    *extract_emails(extracted.description or ""),
+                )
+                if email
+            )
+        )
+        phones = list(
+            dict.fromkeys(
+                phone
+                for phone in (
+                    *(normalize_phone(raw) for raw in (extracted.phones or [])),
+                    *(extract_phones(extracted.description or "")),
+                )
+                if phone
+            )
+        )
+
+        match = matcher.match(name, description_value, characteristics)
+        if not match.keywords:
+            return None
+        if dedupe.is_duplicate(name, article):
+            return None
+        dedupe.add(name, article)
+
+        return Item(
+            run_id=self.run_id,
+            source_id=source_id,
+            page_id=page.id,
+            url=extracted.url or page.final_url or page.url,
+            name=name,
+            article=article,
+            email=emails[0] if emails else None,
+            phone=phones[0] if phones else None,
+            emails=emails,
+            phones=phones,
+            description=description_value,
+            characteristics=characteristics,
+            keywords=match.keywords,
+            score=match.score,
+        )
+
+    # ------------------------------------------------------------------ helpers
+    async def _is_cancelled(self) -> bool:
+        try:
+            if await self.redis.exists(cancel_key(self.run_id)):
+                return True
+        except Exception:
+            logger.warning("Redis cancel check failed for run %s", self.run_id)
+        try:
+            async with self.session_factory() as session:
+                return await RunRepository(session).is_cancel_requested(self.run_id)
+        except Exception:
+            logger.exception("DB cancel check failed for run %s", self.run_id)
+            return False
+
+    async def _add_errors(self, count: int) -> None:
+        if count <= 0:
+            return
+        async with self.session_factory() as session:
+            await RunRepository(session).add_stats(self.run_id, errors=count)
+        self._errors += count
+        await self.events.publish(
+            self.run_id,
+            "progress",
+            {
+                "pages_processed": self._pages,
+                "items_found": self._items,
+                "errors_count": self._errors,
+            },
+        )
+
+    async def _log(self, level: LogLevel | str, message: str) -> None:
+        level_value = level.value if isinstance(level, LogLevel) else str(level)
+        message = message[:2000]
+        try:
+            async with self.session_factory() as session:
+                await LogRepository(session).add(self.run_id, level_value, message)
+        except Exception:
+            logger.exception("Failed to persist log for run %s", self.run_id)
+        try:
+            await self.events.publish(
+                self.run_id,
+                "log",
+                {"level": level_value, "message": message},
+            )
+        except Exception:
+            logger.warning("Failed to publish log event for run %s", self.run_id)
+
+    async def _safe_log(self, level: LogLevel | str, message: str) -> None:
+        try:
+            await self._log(level, message)
+        except Exception:
+            logger.exception("Logging failed for run %s", self.run_id)
+
+    async def _finish(
+        self,
+        status: RunStatus,
+        *,
+        error_message: str | None = None,
+    ) -> None:
+        try:
+            async with self.session_factory() as session:
+                await RunRepository(session).finish(
+                    self.run_id,
+                    status,
+                    error_message=error_message,
+                )
+        except Exception:
+            logger.exception("Failed to finish run %s", self.run_id)
+
+        payload: dict[str, Any] = {
+            "status": status.value,
+            "pages_processed": self._pages,
+            "items_found": self._items,
+            "errors_count": self._errors,
+        }
+        if error_message:
+            payload["error_message"] = error_message
+        try:
+            await self.events.publish(self.run_id, "status", payload)
+            if status in {RunStatus.COMPLETED, RunStatus.CANCELLED, RunStatus.FAILED}:
+                await self.events.publish(self.run_id, "result", payload)
+        except Exception:
+            logger.warning("Failed to publish final events for run %s", self.run_id)

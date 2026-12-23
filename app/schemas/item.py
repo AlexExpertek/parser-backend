@@ -1,0 +1,32 @@
+from datetime import datetime
+from typing import Any
+
+from pydantic import BaseModel, ConfigDict, Field
+
+
+class ItemResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    run_id: int
+    source_id: int
+    page_id: int | None = None
+    url: str
+    name: str | None = None
+    article: str | None = None
+    email: str | None = None
+    phone: str | None = None
+    emails: list[str] = Field(default_factory=list)
+    phones: list[str] = Field(default_factory=list)
+    description: str | None = None
+    characteristics: dict[str, Any] = Field(default_factory=dict)
+    keywords: list[str] = Field(default_factory=list)
+    score: float = 0.0
+    created_at: datetime
+
+
+class ItemListResponse(BaseModel):
+    items: list[ItemResponse]
+    total: int
+    limit: int
+    offset: int

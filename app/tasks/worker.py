@@ -1,0 +1,11 @@
+from app.core.config import get_settings
+from app.core.queue import arq_redis_settings
+from app.tasks.run_parser import run_parser_job
+
+
+class WorkerSettings:
+    functions = [run_parser_job]
+    redis_settings = arq_redis_settings(get_settings())
+    max_jobs = 2
+    job_timeout = 60 * 60 * 4
+    keep_result = 3600

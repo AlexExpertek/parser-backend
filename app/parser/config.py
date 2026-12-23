@@ -1,0 +1,80 @@
+from pathlib import Path
+from typing import Any, Literal
+
+import yaml
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
+
+from app.core.exceptions import ConfigurationError
+
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+
+
+class SourceConfig(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    key: str
+    name: str
+    base_url: str
+    start_urls: list[str] = Field(default_factory=list)
+    mode: Literal["http", "browser", "auto"] = "auto"
+    max_pages: int | None = None
+    max_depth: int | None = None
+    delay_seconds: float | None = None
+    obey_robots: bool = True
+    include_patterns: list[str] = Field(default_factory=list)
+    exclude_patterns: list[str] = Field(default_factory=list)
+    product_link_patterns: list[str] = Field(default_factory=list)
+    selectors: dict[str, Any] = Field(default_factory=dict)
+    enabled: bool = True
+
+
+class KeywordConfig(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    terms: list[str] = Field(default_factory=list)
+    stop_words: list[str] = Field(default_factory=list)
+
+
+def _resolve_path(path: Path) -> Path:
+    if path.is_absolute():
+        return path
+    if path.exists():
+        return path
+    candidate = PROJECT_ROOT / path
+    if candidate.exists():
+        return candidate
+    return path
+
+
+def _load_yaml(path: Path) -> Any:
+    resolved = _resolve_path(path)
+    if not resolved.exists():
+        raise ConfigurationError(f"Config file not found: {resolved}")
+    with resolved.open("r", encoding="utf-8") as fh:
+        return yaml.safe_load(fh) or {}
+
+
+def load_sources(path: Path) -> list[SourceConfig]:
+    data = _load_yaml(path)
+    raw_sources = data.get("sources") or []
+    if not isinstance(raw_sources, list):
+        raise ConfigurationError("sources.yaml: 'sources' must be a list")
+
+    result: list[SourceConfig] = []
+    for entry in raw_sources:
+        try:
+            config = SourceConfig.model_validate(entry)
+        except ValidationError as exc:
+            raise ConfigurationError(f"Invalid source config: {exc}") from exc
+        if not config.start_urls:
+            config.start_urls = [config.base_url]
+        result.append(config)
+    return result
+
+
+def load_keywords(path: Path) -> KeywordConfig:
+    data = _load_yaml(path)
+    try:
+        return KeywordConfig.model_validate(data)
+    except ValidationError as exc:
+        raise ConfigurationError(f"Invalid keywords config: {exc}") from exc

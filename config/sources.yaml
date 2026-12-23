@@ -1,0 +1,83 @@
+# Источники для MVP (Россия, нефтехимическая отрасль).
+# Лимиты небольшие, чтобы MVP-запуск занимал минуты, а не часы.
+sources:
+  - key: sibur
+    name: "СИБУР"
+    base_url: "https://www.sibur.ru/"
+    start_urls:
+      - "https://www.sibur.ru/ru/"
+    mode: auto
+    max_pages: 30
+    max_depth: 2
+    delay_seconds: 0.7
+    obey_robots: true
+    include_patterns:
+      - "https?://(www\\.)?sibur\\.ru/"
+    exclude_patterns:
+      - "/(upload|bitrix|search)/"
+      - "\\.(pdf|zip|rar|docx?|xlsx?|jpe?g|png|gif|svg|webp)(\\?|$)"
+    product_link_patterns:
+      - "/products/"
+      - "/clients/"
+      - "/industry-solutions/"
+      - "/about/"
+    selectors: {}
+    enabled: true
+
+  - key: neftegaz
+    name: "Neftegaz.RU"
+    base_url: "https://neftegaz.ru/"
+    start_urls:
+      - "https://neftegaz.ru/"
+    mode: http
+    max_pages: 40
+    max_depth: 2
+    delay_seconds: 0.7
+    obey_robots: true
+    include_patterns:
+      - "https?://(www\\.)?neftegaz\\.ru/(news|articles|tags)/"
+    exclude_patterns:
+      - "/(upload|bitrix|search|ajax|personal)/"
+      - "\\.(pdf|zip|rar|docx?|xlsx?|jpe?g|png|gif|svg|webp)(\\?|$)"
+    product_link_patterns:
+      - "/news/|/articles/"
+    selectors: {}
+    enabled: true
+
+  - key: chemport
+    name: "ChemPort.Ru"
+    base_url: "https://chemport.ru/"
+    start_urls:
+      - "https://chemport.ru/"
+    mode: http
+    max_pages: 25
+    max_depth: 2
+    delay_seconds: 0.7
+    obey_robots: true
+    include_patterns:
+      - "https?://(www\\.)?chemport\\.ru/"
+    exclude_patterns:
+      - "/(upload|search|forum|bitrix)/"
+      - "\\.(pdf|zip|rar|docx?|xlsx?|jpe?g|png|gif|svg|webp)(\\?|$)"
+    product_link_patterns: []
+    selectors: {}
+    enabled: true
+
+  - key: metaprom
+    name: "Метапром"
+    base_url: "https://metaprom.ru/"
+    start_urls:
+      - "https://metaprom.ru/"
+    mode: http
+    max_pages: 25
+    max_depth: 2
+    delay_seconds: 0.7
+    obey_robots: true
+    include_patterns:
+      - "https?://(www\\.)?metaprom\\.ru/"
+    exclude_patterns:
+      - "/(upload|search|bitrix)/"
+      - "\\.(pdf|zip|rar|docx?|xlsx?|jpe?g|png|gif|svg|webp)(\\?|$)"
+    product_link_patterns: []
+    selectors: {}
+    enabled: true

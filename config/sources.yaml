@@ -81,3 +81,27 @@ sources:
     product_link_patterns: []
     selectors: {}
     enabled: true
+
+# Пример источника с авторизацией по форме (учётные данные — в переменных окружения):
+#  - key: private-source
+#    name: "Закрытый каталог"
+#    base_url: "https://private.example.ru/"
+#    start_urls: ["https://private.example.ru/catalog/"]
+#    mode: browser
+#    max_pages: 100
+#    max_depth: 2
+#    delay_seconds: 1.0
+#    obey_robots: true
+#    auth:
+#      type: form
+#      login_url: "https://private.example.ru/login"
+#      username_env: PRIVATE_SOURCE_LOGIN
+#      password_env: PRIVATE_SOURCE_PASSWORD
+#      username_selector: "input[name=login]"
+#      password_selector: "input[name=password]"
+#      submit_selector: "button[type=submit]"
+#      success_selector: ".account"
+#      check_url: "https://private.example.ru/catalog/"
+#      check_selector: ".catalog"
+#      session_ttl_minutes: 120
+#    enabled: true

@@ -18,6 +18,8 @@ class Settings(BaseSettings):
     jwt_secret: str = "change-me-in-production"
     jwt_algorithm: str = "HS256"
     access_token_expire_minutes: int = 1440
+    session_encryption_key: str = "change-me-session-encryption-key"
+    session_default_ttl_minutes: int = 1440
     admin_username: str = "admin"
     admin_password: str = "admin"
 

@@ -9,6 +9,23 @@ from app.core.exceptions import ConfigurationError
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
 
+class SourceAuthConfig(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    type: Literal["form"] = "form"
+    login_url: str
+    username_env: str
+    password_env: str
+    username_selector: str
+    password_selector: str
+    submit_selector: str | None = None
+    success_selector: str | None = None
+    success_url_contains: str | None = None
+    check_url: str | None = None
+    check_selector: str | None = None
+    session_ttl_minutes: int | None = None
+
+
 class SourceConfig(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
@@ -25,6 +42,7 @@ class SourceConfig(BaseModel):
     exclude_patterns: list[str] = Field(default_factory=list)
     product_link_patterns: list[str] = Field(default_factory=list)
     selectors: dict[str, Any] = Field(default_factory=dict)
+    auth: SourceAuthConfig | None = None
     enabled: bool = True
 
 

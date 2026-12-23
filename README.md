@@ -13,11 +13,12 @@ Backend веб-парсера по сайтам нефтехимической �
 - фоновые задачи Redis + ARQ;
 - статусы, прогресс и логи в реальном времени через WebSocket;
 - JWT-авторизация администратора;
+- хранение сессий источников (cookies + storage_state Playwright) в зашифрованном виде, вход по форме через Playwright;
 - экспорт результатов в CSV и XLSX.
 
 ## Стек
 
-Python 3.12 · FastAPI · PostgreSQL 18 · SQLAlchemy 2 (async) + asyncpg · Alembic · Redis + ARQ · httpx · BeautifulSoup4/lxml · Playwright · pymorphy3 · Pydantic v2 · PyJWT · openpyxl · pytest · ruff · mypy.
+Python 3.12 · FastAPI · PostgreSQL 18 · SQLAlchemy 2 (async) + asyncpg · Alembic · Redis + ARQ · httpx · BeautifulSoup4/lxml · Playwright · pymorphy3 · Pydantic v2 · PyJWT · cryptography · openpyxl · pytest · ruff · mypy.
 
 ## Архитектура
 
@@ -83,9 +84,11 @@ uv run playwright install chromium
 
 ## Конфигурация
 
-- `.env` (пример — `.env.example`): подключения к PostgreSQL/Redis, JWT, администратор, лимиты парсера.
-- `config/sources.yaml`: источники, стартовые URL, режим `http`/`browser`/`auto`, лимиты, `robots.txt`, regex-фильтры, CSS-селекторы.
+- `.env` (пример — `.env.example`): подключения к PostgreSQL/Redis, JWT, ключ шифрования сессий, администратор, лимиты парсера.
+- `config/sources.yaml`: источники, стартовые URL, режим `http`/`browser`/`auto`, лимиты, `robots.txt`, regex-фильтры, CSS-селекторы, опциональная настройка `auth` для сайтов с входом.
 - `config/keywords.yaml`: ключевые слова и стоп-слова.
+
+Сессии источников (`cookies` + `storage_state`) хранятся зашифрованными в таблице `source_sessions`; учётные данные сайтов задаются не в YAML, а через переменные окружения, имена которых указаны в `auth.username_env` / `auth.password_env`.
 
 ## API и WebSocket
 

@@ -21,6 +21,7 @@ class SourceResponse(BaseModel):
     exclude_patterns: list[str] = Field(default_factory=list)
     product_link_patterns: list[str] = Field(default_factory=list)
     selectors: dict[str, Any] = Field(default_factory=dict)
+    auth: dict[str, Any] = Field(default_factory=dict)
     enabled: bool
     created_at: datetime
     updated_at: datetime

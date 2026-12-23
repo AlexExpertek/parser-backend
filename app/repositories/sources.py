@@ -42,6 +42,7 @@ class SourceRepository:
                     exclude_patterns=list(config.exclude_patterns),
                     product_link_patterns=list(config.product_link_patterns),
                     selectors=dict(config.selectors),
+                    auth=config.auth.model_dump(mode="json") if config.auth else {},
                     enabled=config.enabled,
                 )
                 self.session.add(source)
@@ -59,6 +60,7 @@ class SourceRepository:
                 existing.exclude_patterns = list(config.exclude_patterns)
                 existing.product_link_patterns = list(config.product_link_patterns)
                 existing.selectors = dict(config.selectors)
+                existing.auth = config.auth.model_dump(mode="json") if config.auth else {}
                 existing.enabled = config.enabled
                 result_map[config.key] = existing
         await self.session.commit()

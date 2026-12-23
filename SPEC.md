@@ -46,7 +46,9 @@
 - Конвейер: discovery → fetch → extract → normalize → filter → dedupe → save.
 - Гибридная загрузка: `httpx` (основной режим) и Playwright Chromium (JS-сайты / fallback в режиме `auto`).
 - Учёт `robots.txt`, задержки на домен, ретраи, файловый кэш HTML.
+- Сессии источников: cookies/storage_state в зашифрованном виде, вход по форме через Playwright, проверка/переиспользование сессии, общий контекст браузера на источник в рамках запуска.
 - Извлечение JSON-LD Product, HTML-фолбэк, CSS-селекторы для нетиповых сайтов.
+- Сессии источников (`source_sessions`) с шифрованием и форменной авторизацией через Playwright; загрузка/сохранение cookies для httpx и storage_state для браузера.
 - Экспорт CSV и XLSX.
 - Unit-тесты, `ruff`, `mypy`.
 
@@ -157,6 +159,16 @@
 - CORS: `CORS_ORIGINS` (по умолчанию `http://localhost:5173`).
 - Значения по умолчанию `admin/admin` и dev-JWT допустимы только для локального MVP; перед продакшеном обязательна замена.
 
+### 4.10. Сессии источников
+
+- Сессии включаются только при наличии блока `auth` у источника в `sources.yaml`; для публичных сайтов поведение не меняется.
+- `auth` (тип `form`): `login_url`, `username_env`, `password_env`, `username_selector`, `password_selector`, `submit_selector`, `success_selector`, `success_url_contains`, `check_url`, `check_selector`, `session_ttl_minutes`. Логин/пароль берутся из переменных окружения (имена — в конфиге), не хранятся в YAML/БД/логах.
+- Сессия хранится в `source_sessions` (одна на источник) в поле `payload_encrypted` (Fernet, ключ `SESSION_ENCRYPTION_KEY`) и содержит `storage_state` Playwright и cookies для httpx; срок действия — `expires_at` (`session_ttl_minutes` или `SESSION_DEFAULT_TTL_MINUTES`).
+- В начале источника: загрузить сессию из БД; если истекла/не расшифровалась — считать отсутствующей; при `check_url` проверить валидность через Playwright (`check_selector` должен быть виден); при невалидной — удалить и выполнить вход; при отсутствии сессии — выполнить вход по форме (`success_selector` и/или `success_url_contains` как критерии успеха), сохранить `storage_state` и cookies.
+- Cookies загружаются в httpx-клиент перед обходом; Playwright-контекст на источник создаётся с `storage_state` и переиспользуется для всех страниц источника; в конце источника обновлённые `storage_state` и cookies сохраняются в БД.
+- Если для источника с `auth` не заданы переменные окружения с логином/паролем — источник завершается ошибкой (`SourceAuthError`), запись в лог и `errors_count`.
+- При ошибке сохранения сессии обход не прерывается (warning в лог). Контекст браузера и cookies httpx очищаются после каждого источника.
+
 ---
 
 ## 5. Архитектура
@@ -228,6 +240,9 @@ Application: AuthService, RunService, PipelineService, EventBus, ExportService
 
 ### `run_logs`
 `id`, `run_id` FK CASCADE, `level`, `message`, `created_at`.
+
+### `source_sessions`
+`id`, `source_id` FK CASCADE unique, `payload_encrypted` (зашифрованный JSON: `storage_state`, `http_cookies`), `status`, `expires_at`, `created_at`, `updated_at`.
 
 Сырой HTML хранится в файлах `data/raw/`, не в БД. Экспорт — файлы на лету.
 
@@ -308,6 +323,8 @@ Swagger UI: `/docs`, ReDoc: `/redoc`, OpenAPI: `/openapi.json`.
 | `JWT_ALGORITHM` | HS256 |
 | `ACCESS_TOKEN_EXPIRE_MINUTES` | 1440 |
 | `ADMIN_USERNAME` / `ADMIN_PASSWORD` | admin / admin |
+| `SESSION_ENCRYPTION_KEY` | ключ шифрования сессий (dev-значение заменить в продакшене) |
+| `SESSION_DEFAULT_TTL_MINUTES` | 1440 |
 | `SOURCES_CONFIG_PATH` | config/sources.yaml |
 | `KEYWORDS_CONFIG_PATH` | config/keywords.yaml |
 | `DATA_DIR` | data |
@@ -334,6 +351,23 @@ Swagger UI: `/docs`, ReDoc: `/redoc`, OpenAPI: `/openapi.json`.
 Все: `obey_robots: true`, исключения на upload/search/bitrix и файловые расширения. Параметры можно менять в YAML без изменения кода; синхронизация в БД происходит при старте API / старте задачи.
 
 `selectors` (все опциональны): `container`, `name`, `article`, `description`, `email`, `phone` — CSS-селекторы.
+
+`auth` (опционально, для закрытых сайтов) — параметры входа по форме; пример:
+
+```yaml
+    auth:
+      type: form
+      login_url: "https://site.ru/login"
+      username_env: SITE_LOGIN
+      password_env: SITE_PASSWORD
+      username_selector: "input[name=login]"
+      password_selector: "input[name=password]"
+      submit_selector: "button[type=submit]"
+      success_selector: ".account"
+      check_url: "https://site.ru/catalog"
+      check_selector: ".catalog"
+      session_ttl_minutes: 120
+```
 
 ### `config/keywords.yaml`
 
@@ -385,7 +419,7 @@ uv run playwright install chromium   # один раз, при необходи�
 
 ## 11. Тестирование и качество
 
-- `uv run pytest -q` — 21 unit-тест (нормализация, фильтр, экстракторы на HTML-фикстурах, дедуп, ссылки, security, кэш/детекция SPA).
+- `uv run pytest -q` — 27 unit-тестов (нормализация, фильтр, экстракторы на HTML-фикстурах, дедуп, ссылки, security, кэш/детекция SPA, шифрование сессий, конфиг auth, cookies httpx).
 - `uv run ruff check .`
 - `uv run mypy app` (strict-ish настройки, `ignore_missing_imports=true`).
 - Тесты не требуют БД/Redis.
@@ -410,6 +444,7 @@ uv run playwright install chromium   # один раз, при необходи�
 - **PostgreSQL сразу**, не SQLite: PostgreSQL 18 в Docker, но из-за задержки с WSL2 тестировали на временном локальном кластере PostgreSQL 18 на порту 5433.
 - **Redis + ARQ сразу:** обосновано необходимостью сохранять запуски при перезапуске API и масштабировать воркеры; Redis не хранит постоянные данные.
 - **Docker пока только для БД/Redis**, backend и worker локально; один-кнопочный запуск всего через Docker — позже.
+- **Сессии источников** реализованы на уровне инфраструктуры: `source_sessions` + шифрование Fernet (`cryptography`), форменный вход через Playwright, проверка через `check_url`, переиспользование контекста браузера на источник и сохранение cookies/storage_state. Конкретные закрытые сайты-источники ещё не подключены.
 - **pandas исключён из зависимостей:** в venv на сетевом диске Windows numpy не загрузил DLL (`_multiarray_umath`); экспорт переписан на стандартный `csv` + `openpyxl`, что надёжнее и легче.
 - **Канонизация URL сохраняет завершающий `/`:** иначе `sibur.ru/ru/` превращался в `sibur.ru/ru` и давал 404.
 - **localhost → 127.0.0.1:** на Windows подключения к `localhost` зависали/таймаутили на IPv6; в `DATABASE_URL` и `REDIS_URL` используется `127.0.0.1`.
@@ -420,10 +455,12 @@ uv run playwright install chromium   # один раз, при необходи�
 
 ### Текущее состояние на 23.12.2026
 
-- Коммиты в `dev`: `e3a12fb` (backend MVP), `bf2cf22` (подробный README). После создания спецификации и обновления README будет ещё один коммит.
+- Коммиты в `dev`: `e3a12fb` (backend MVP), `bf2cf22` (подробный README), `5d1d3ea` (SPEC.md и сокращённый README). Ветка `feature/parser-mvp` создана от `dev` для текущих изменений (сессии источников).
 - Docker Desktop установлен; компоненты WSL (`Microsoft-Windows-Subsystem-Linux`, `VirtualMachinePlatform`) включены, WSL 3.0.5 установлен, но **требуется перезагрузка Windows**. До перезагрузки Docker-движок недоступен.
 - Временные процессы API/worker/PostgreSQL/Redis после проверки остановлены.
 - Frontend-репозиторий ещё не создан.
+
+После добавления сессий проверено на временном PostgreSQL 18 + Redis: миграция `0002_source_sessions` применилась, `SessionService` сохраняет/читает/удаляет зашифрованную сессию, запуск `chemport` после изменений завершился успешно (25 страниц, 7 товаров, 0 ошибок), `ruff`/`mypy`/`pytest` проходят (27 тестов).
 
 ---
 

@@ -1,136 +1,253 @@
 # Parser Backend
 
-Backend веб-парсера по сайтам нефтехимической отрасли: обход сайтов, извлечение товаров/контактов, фильтрация по ключевым словам, хранение в PostgreSQL, статусы и логи через WebSocket, экспорт CSV/XLSX.
+Backend веб-парсера по сайтам нефтехимической отрасли. Сервис обходит сайты-источники, ищет релевантные страницы и товары по ключевым словам («нефтехимия» и словоформы), извлекает контактные и товарные данные, сохраняет их в PostgreSQL и отдаёт через REST API и WebSocket для админ-панели.
 
-## Стек
+## О проекте
 
-- Python 3.12, FastAPI, Uvicorn
-- PostgreSQL 18, SQLAlchemy 2 (async), asyncpg, Alembic
-- Redis + ARQ worker
-- httpx + BeautifulSoup4/lxml + Playwright (fallback для JS-сайтов)
-- pymorphy3 (словоформы ключевых слов)
-- Pydantic v2 / pydantic-settings, PyJWT
-- openpyxl + стандартный csv (экспорт)
-- pytest, ruff, mypy
+Что умеет MVP:
+
+- обход сайтов по внутренним ссылкам с лимитами глубины и числа страниц;
+- загрузка страниц через `httpx` и Playwright (для JS-сайтов, в режиме `auto` или `browser`);
+- учёт `robots.txt`, задержки на домен, ретраи, кэш сырого HTML;
+- извлечение наименования, артикула, e-mail, телефонов, описания, характеристик и URL страницы;
+- фильтрация по ключевым словам с лемматизацией (pymorphy3), скоринг релевантности;
+- дедупликация по артикулу и названию в рамках источника;
+- сохранение запусков, страниц, товаров и логов в PostgreSQL;
+- очередь фоновых задач через Redis + ARQ worker;
+- статусы, прогресс и логи запуска в реальном времени через WebSocket;
+- авторизация администратора по JWT (`admin/admin` по умолчанию);
+- экспорт найденных товаров в CSV и XLSX;
+- ручной запуск парсера через API (кнопка в будущей админке).
+
+В текущую версию не входят: RAG-генерация карточек, интеграция с Битрикс24, рассылка и планировщик по расписанию — они добавляются следующими этапами поверх этого backend.
 
 ## Архитектура
 
 ```
-FastAPI API + WebSocket
-        │
-        ▼
-Сервисный слой: AuthService, RunService, PipelineService, EventBus, ExportService
-        │
-        ├──► Доменный слой: parser
-        │      discovery → fetch → extract → normalize → filter → dedupe
-        │
-        └──► Инфраструктура: repositories → PostgreSQL,
-                              Redis (ARQ очередь + Pub/Sub), кэш HTML, конфиги, логи
+                 Frontend / API-клиент
+                    │ REST        │ WebSocket
+                    ▼             ▼
+┌──────────────────── FastAPI ────────────────────┐
+│  REST API              WebSocket                │
+│  /auth, /runs,         /ws/runs/{id}            │
+│  /items, /sources,     snapshot + события       │
+│  /export, /health                               │
+└────────────────────────┬────────────────────────┘
+                         ▼
+               Сервисный слой (services)
+   AuthService · RunService · PipelineService
+   EventBus · ExportService
+                         │
+        ┌────────────────┼─────────────────┐
+        ▼                ▼                 ▼
+   Доменный слой     Репозитории      Инфраструктура
+   parser            PostgreSQL        Redis (ARQ очередь,
+   discovery         (SQLAlchemy)      Pub/Sub событий)
+   fetch             │                 файловый кэш HTML
+   extract           ▼                 конфиги, логи
+   normalize     crawl_runs, sources,
+   filter        pages, items, run_logs, users
+   dedupe
 ```
 
-Запуск парсера:
+Конвейер парсинга: `discovery → fetch → extract → normalize → filter → dedupe → save`.
 
-1. `POST /api/v1/runs` создаёт запуск (`queued`) и ставит задачу в Redis (ARQ).
-2. Worker забирает задачу, переводит запуск в `running` и выполняет конвейер.
-3. События `status`, `stage`, `progress`, `log`, `result`, `error` публикуются в Redis-канал `run:{id}:events`.
-4. API пересылает события подключённым WebSocket-клиентам.
-5. Результаты и логи сохраняются в PostgreSQL.
+Запуск:
 
-## Структура
+1. `POST /api/v1/runs` создаёт запись запуска в PostgreSQL (`queued`) и ставит задачу в Redis через ARQ.
+2. ARQ worker забирает задачу, переводит запуск в `running` и запускает `PipelineService`.
+3. Парсер обходит источники, сохраняет страницы/товары/статистику в PostgreSQL.
+4. События (`status`, `stage`, `progress`, `log`, `result`, `error`) публикуются в Redis-канал `run:{id}:events`.
+5. FastAPI пересылает события подключённым WebSocket-клиентам.
+6. При завершении запуск получает статус `completed`, `failed` или `cancelled`.
+
+Слои разделены по зависимостям: `api/ws → services → parser / repositories → db`. Доменный слой `parser` не зависит от FastAPI и БД, репозитории — единственное место SQL-запросов.
+
+## Стек
+
+- Python 3.12, FastAPI, Uvicorn
+- PostgreSQL 18, SQLAlchemy 2 async, asyncpg, Alembic
+- Redis 8 + ARQ worker
+- httpx, BeautifulSoup4, lxml, Playwright Chromium
+- pymorphy3, PyYAML, Pydantic v2 / pydantic-settings, PyJWT
+- openpyxl + стандартный csv (экспорт)
+- pytest, ruff, mypy
+
+## Структура проекта
 
 ```
-app/
-  main.py
-  api/            # REST-роутеры, зависимости
-  ws/             # WebSocket-роутер, протокол
-  schemas/        # Pydantic-схемы API/WS
-  services/       # бизнес-логика и оркестрация
-  parser/
-    discovery/    # ссылки, фильтр URL
-    fetch/        # http, playwright, robots, кэш, rate limit
-    extract/      # общий экстрактор (JSON-LD, meta, таблицы, селекторы)
-    normalize/    # текст, телефоны, e-mail, артикулы
-    filter/       # ключевые слова (pymorphy3)
-    dedupe/       # дедупликация
-  repositories/   # доступ к данным
-  db/             # сессии, ORM-модели
-  core/           # настройки, безопасность, логирование, очередь
-  tasks/          # ARQ worker
-alembic/          # миграции
-config/           # sources.yaml, keywords.yaml
-tests/            # unit-тесты
+parser-backend/
+  app/
+    main.py              # FastAPI app, lifespan, CORS, роутеры
+    api/                 # REST-роутеры и зависимости
+    ws/                  # WebSocket-роутер и протокол
+    schemas/             # Pydantic-схемы API/WS
+    services/            # AuthService, RunService, PipelineService, EventBus, ExportService
+    parser/
+      models.py
+      discovery/         # извлечение ссылок и фильтр URL
+      fetch/             # http_fetcher, browser_fetcher, robots, cache, rate_limit
+      extract/           # generic extractor + адаптеры сайтов
+      normalize/         # текст, телефоны, e-mail, артикулы
+      filter/            # ключевые слова (pymorphy3)
+      dedupe/
+    repositories/        # доступ к данным
+    db/                  # сессии, ORM-модели, enums
+    core/                # настройки, безопасность, логи, очередь
+    tasks/               # ARQ worker
+  alembic/               # миграции
+  config/
+    sources.yaml         # источники и лимиты обхода
+    keywords.yaml        # ключевые слова и стоп-слова
+  tests/                 # unit-тесты и HTML-фикстуры
+  docker-compose.yml     # PostgreSQL и Redis
+  .env.example
 ```
 
-## Локальный запуск
+## Требования
 
-Требования: Python 3.12, `uv`, Docker (для PostgreSQL и Redis), браузер Chromium для Playwright (опционально, для JS-сайтов).
+- Python 3.12 и [uv](https://docs.astral.sh/uv/)
+- Docker Desktop с WSL2 или Hyper-V (для PostgreSQL и Redis в контейнерах) **или** локальные PostgreSQL 18 и Redis
+- Браузер Playwright Chromium — нужен только для JS-сайтов
+
+## Быстрый старт (Docker: PostgreSQL + Redis)
 
 ```powershell
-# 1. Зависимости
+# 1. Зависимости Python
 uv sync
 
-# 2. Окружение
+# 2. Локальное окружение
 Copy-Item .env.example .env
 
-# 3. PostgreSQL и Redis в Docker
+# 3. Поднять PostgreSQL (порт 5433) и Redis (порт 6379)
 docker compose up -d
 
-# 4. Миграции
+# 4. Применить миграции
 uv run alembic upgrade head
 
-# 5. API (терминал 1)
-uv run uvicorn app.main:app --reload --port 8000
+# 5. Терминал 1 — API
+uv run uvicorn app.main:app --host 127.0.0.1 --port 8000
 
-# 6. Worker (терминал 2)
+# 6. Терминал 2 — ARQ worker
 uv run arq app.tasks.worker.WorkerSettings
 
-# 7. Браузеры Playwright (один раз, если нужен fallback для JS-сайтов)
+# 7. Один раз установить браузер для Playwright (если нужен fallback JS)
 uv run playwright install chromium
 ```
 
-- Swagger: http://localhost:8000/docs
-- Health: http://localhost:8000/api/v1/health
-- Readiness (PostgreSQL + Redis): http://localhost:8000/api/v1/health/ready
-- Админ по умолчанию: `admin / admin` (из `.env`)
+Проверка:
 
-## Основные эндпоинты
+- Swagger UI: http://127.0.0.1:8000/docs
+- Health: http://127.0.0.1:8000/api/v1/health
+- Готовность (БД + Redis): http://127.0.0.1:8000/api/v1/health/ready
+- Вход по умолчанию: `admin / admin`
 
-| Метод | Путь | Описание |
-|---|---|---|
-| POST | `/api/v1/auth/login` | Вход, возвращает JWT |
-| GET | `/api/v1/auth/me` | Текущий пользователь |
-| POST | `/api/v1/runs` | Запустить парсер (ставит задачу в очередь) |
-| GET | `/api/v1/runs` | История запусков |
-| GET | `/api/v1/runs/{id}` | Статус запуска |
-| POST | `/api/v1/runs/{id}/cancel` | Отменить запуск |
-| GET | `/api/v1/runs/{id}/logs` | Логи запуска |
-| GET | `/api/v1/items` | Товары с фильтрами `run_id`, `source_id`, `q`, пагинацией |
-| GET | `/api/v1/runs/{id}/items` | Товары конкретного запуска |
-| GET | `/api/v1/sources` | Источники |
-| GET | `/api/v1/runs/{id}/export?format=csv\|xlsx` | Экспорт результатов |
+> Docker Desktop на Windows требует включённых WSL2 или Hyper-V и перезагрузки после включения компонентов Windows.
 
-Все эндпоинты кроме `/health*` и `/auth/login` требуют `Authorization: Bearer <token>`.
+## Локальный запуск без Docker
 
-## WebSocket
+Backend можно запустить на локальных PostgreSQL и Redis, без контейнеров.
 
-`ws://localhost:8000/ws/runs/{run_id}?token=<jwt>`
+1. Запустите PostgreSQL 18 на `127.0.0.1:5433` (или измените `DATABASE_URL` в `.env`), создайте базу `parser` и пользователя `parser` с паролем `1`.
+2. Запустите Redis на `127.0.0.1:6379`.
+3. Выполните шаги 1, 2, 4–7 из раздела «Быстрый старт», пропустив `docker compose up -d`.
 
-При подключении сервер отправляет `snapshot` с текущим состоянием запуска и последними логами. Далее идут события:
-
-```json
-{"seq": 1, "type": "progress", "run_id": 1, "data": {"pages_processed": 10, "items_found": 2, "errors_count": 0}, "ts": "..."}
-```
-
-Типы событий: `status`, `stage`, `progress`, `log`, `result`, `error`.
-Команда от клиента: `{"action": "cancel"}`.
+Для отдельного пользовательского кластера PostgreSQL на Windows (без изменения существующей службы) можно использовать бинарники из `C:\Program Files\PostgreSQL\18\bin`: `initdb`, `pg_ctl start -o "-p 5433 -h 127.0.0.1"`, `createdb`.
 
 ## Конфигурация
 
-- `config/sources.yaml` — источники, стартовые URL, режим (`http` / `browser` / `auto`), лимиты, `robots.txt`, шаблоны include/exclude, приоритетные ссылки на товары, CSS-селекторы.
-- `config/keywords.yaml` — ключевые слова и стоп-слова. Словоформы учитываются лемматизацией pymorphy3.
-- `.env` — строка подключения к PostgreSQL, Redis, JWT, админ, лимиты парсера.
+### `.env`
 
-Поля товара: наименование, артикул, e-mail, телефон (плюс полные списки `emails`/`phones`), описание, характеристики, URL страницы, источник, ключевые слова, скоринг.
+Основные параметры (см. `.env.example`):
+
+- `DATABASE_URL` — строка подключения SQLAlchemy (по умолчанию `postgresql+asyncpg://parser:1@127.0.0.1:5433/parser`);
+- `REDIS_URL` — адрес Redis;
+- `JWT_SECRET`, `JWT_ALGORITHM`, `ACCESS_TOKEN_EXPIRE_MINUTES` — авторизация;
+- `ADMIN_USERNAME`, `ADMIN_PASSWORD` — администратор, создаётся при старте;
+- `SOURCES_CONFIG_PATH`, `KEYWORDS_CONFIG_PATH` — пути к YAML;
+- `MAX_CONCURRENT_FETCHES`, `PLAYWRIGHT_CONCURRENCY`, `REQUEST_TIMEOUT_SECONDS`, `HTTP_RETRIES`;
+- `DEFAULT_MAX_PAGES`, `DEFAULT_MAX_DEPTH`, `DEFAULT_DELAY_SECONDS`;
+- `DATA_DIR`, `RAW_CACHE_ENABLED`.
+
+### `config/sources.yaml`
+
+Для каждого источника задаются:
+
+- `key`, `name`, `base_url`, `start_urls`;
+- `mode`: `http` | `browser` | `auto`;
+- `max_pages`, `max_depth`, `delay_seconds`, `obey_robots`;
+- `include_patterns`, `exclude_patterns`, `product_link_patterns` (регулярные выражения);
+- `selectors` — CSS-селекторы для нестандартной вёрстки (`container`, `name`, `article`, `description`, `email`, `phone`);
+- `enabled`.
+
+В репозитории настроены 4 российских источника для MVP: СИБУР, Neftegaz.RU, ChemPort.Ru, Метапром. Лимиты небольшие; при необходимости их можно увеличить.
+
+### `config/keywords.yaml`
+
+- `terms` — ключевые слова и формы («нефтехимия», «нефтехим», «нефтехимический» и т.д.);
+- `stop_words` — стоп-слова.
+
+Словоформы дополнительно покрываются лемматизацией pymorphy3: например, «нефтехимической» сопоставляется с «нефтехимический».
+
+## Данные и экспорт
+
+Таблицы PostgreSQL:
+
+- `sources` — источники и параметры обхода;
+- `crawl_runs` — статусы, время, счётчики, ошибки;
+- `pages` — обработанные страницы, режим загрузки, хэш и путь к кэшу;
+- `items` — товары: наименование, артикул, e-mail, телефон, полные списки `emails`/`phones`, описание, характеристики (`JSONB`), ключевые слова, скоринг, URL;
+- `run_logs` — логи запусков;
+- `users` — администраторы.
+
+Сырой HTML сохраняется в `data/raw/` (отключается через `RAW_CACHE_ENABLED=false`). Экспорт генерируется по запросу: CSV в UTF-8 с BOM для Excel и XLSX.
+
+## API
+
+Все эндпоинты, кроме `/api/v1/health*` и `/api/v1/auth/login`, требуют заголовок `Authorization: Bearer <token>`.
+
+| Метод | Путь | Описание |
+|---|---|---|
+| GET | `/api/v1/health` | Liveness |
+| GET | `/api/v1/health/ready` | Проверка PostgreSQL и Redis |
+| POST | `/api/v1/auth/login` | Вход, возвращает JWT (`username`, `password`) |
+| GET | `/api/v1/auth/me` | Текущий пользователь |
+| POST | `/api/v1/runs` | Запустить обход; тело опционально: `{"source_keys": ["chemport"]}` |
+| GET | `/api/v1/runs?limit=20&offset=0` | История запусков |
+| GET | `/api/v1/runs/{id}` | Статус и статистика запуска |
+| POST | `/api/v1/runs/{id}/cancel` | Запросить отмену |
+| GET | `/api/v1/runs/{id}/logs?limit=200` | Логи запуска |
+| GET | `/api/v1/items?run_id=&source_id=&q=&limit=&offset=` | Товары с фильтрами и поиском |
+| GET | `/api/v1/runs/{id}/items?...` | Товары конкретного запуска |
+| GET | `/api/v1/sources` | Список источников |
+| GET | `/api/v1/runs/{id}/export?format=csv\|xlsx` | Скачать CSV или XLSX |
+
+## WebSocket
+
+`ws://127.0.0.1:8000/ws/runs/{run_id}?token=<jwt>`
+
+При подключении сервер отправляет `snapshot` с текущим состоянием запуска и последними логами. Далее приходят события:
+
+```json
+{
+  "seq": 1,
+  "type": "progress",
+  "run_id": 2,
+  "data": {
+    "source_key": "chemport",
+    "pages_processed": 10,
+    "items_found": 2,
+    "errors_count": 0
+  },
+  "ts": "2026-12-23T11:17:40.000000+00:00"
+}
+```
+
+Типы событий: `status`, `stage`, `progress`, `log`, `result`, `error`. Команда от клиента:
+
+```json
+{"action": "cancel"}
+```
 
 ## Проверки
 
@@ -140,9 +257,12 @@ uv run mypy app
 uv run pytest -q
 ```
 
-## Примечания
+Unit-тесты покрывают нормализацию, фильтр ключевых слов, извлечение JSON-LD/HTML/селекторов, дедупликацию, фильтр ссылок, безопасность (JWT/пароли) и кэш.
 
-- Сырой HTML кэшируется в `data/raw/` (отключается `RAW_CACHE_ENABLED=false`).
-- Экспорт формируется по запросу (CSV UTF-8 с BOM для Excel; XLSX).
-- В MVP запуск парсера ручной (кнопка/API), расписание — следующий этап.
-- Redis используется как очередь задач и Pub/Sub; постоянные данные хранятся только в PostgreSQL.
+## Ограничения MVP и следующие шаги
+
+- Запуск парсера ручной (API/кнопка); планировщик по расписанию — следующий этап.
+- RAG-карточки товаров, Битрикс24 и рассылка ещё не реализованы.
+- Для каждого нетипового сайта может понадобиться адаптер или CSS-селекторы в `sources.yaml`.
+- Сайты с сильной антибот-защитой могут требовать прокси/дополнительные настройки Playwright.
+- Перед продакшеном: сменить `admin/admin` и `JWT_SECRET`, развернуть PostgreSQL/Redis в защищённом контуре, настроить HTTPS, резервное копирование и мониторинг.

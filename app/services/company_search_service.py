@@ -98,12 +98,20 @@ class CompanySearchService:
                 if isinstance(okved_raw, list)
                 else []
             )
-            region = params.get("region")
-            region_value = (
-                str(region).strip()
-                if isinstance(region, str) and region.strip()
-                else None
+            regions_raw = params.get("regions")
+            regions = (
+                [
+                    str(item).strip()
+                    for item in regions_raw
+                    if isinstance(item, str) and item.strip()
+                ]
+                if isinstance(regions_raw, list)
+                else []
             )
+            if not regions:
+                legacy_region = params.get("region")
+                if isinstance(legacy_region, str) and legacy_region.strip():
+                    regions = [legacy_region.strip()]
             active_only = bool(params.get("active_only", True))
             keywords_raw = params.get("keywords")
             extra_keywords = (
@@ -124,36 +132,43 @@ class CompanySearchService:
                 break
             try:
                 if provider == "checko":
-                    await self._log(LogLevel.INFO, "Провайдер: Checko API")
+                    await self._log(LogLevel.INFO, "Провайдер: Чекко API")
+                    region_options: list[str | None] = list(regions) if regions else [None]
                     for okved in okved_codes:
-                        if await self._is_cancelled():
-                            cancelled = True
+                        for region_code in region_options:
+                            if await self._is_cancelled():
+                                cancelled = True
+                                break
+                            label = f"ОКВЭД {okved}"
+                            if region_code:
+                                label = f"{label}, регион {region_code}"
+                            await self._log(
+                                LogLevel.INFO, f"Чекко: поиск по {label}"
+                            )
+                            raw_records = await checko.search_by_okved(
+                                okved,
+                                region=region_code,
+                                active_only=active_only,
+                            )
+                            parsed = [
+                                item
+                                for record in raw_records
+                                if (item := parse_checko_search_record(record)) is not None
+                            ]
+                            linked_new, updated = await self._save_companies(
+                                parsed, provider, matched_okved=okved
+                            )
+                            self._pages += 1
+                            self._companies += linked_new
+                            await self._add_stats(pages=1, items=linked_new)
+                            await self._publish_progress(provider)
+                            await self._log(
+                                LogLevel.INFO,
+                                f"Чекко: {label} — найдено {len(raw_records)}, "
+                                f"новых компаний: {linked_new}, обновлено: {updated}",
+                            )
+                        if cancelled:
                             break
-                        await self._log(
-                            LogLevel.INFO, f"Checko: поиск по ОКВЭД {okved}"
-                        )
-                        raw_records = await checko.search_by_okved(
-                            okved,
-                            region=region_value,
-                            active_only=active_only,
-                        )
-                        parsed = [
-                            item
-                            for record in raw_records
-                            if (item := parse_checko_search_record(record)) is not None
-                        ]
-                        linked_new, updated = await self._save_companies(
-                            parsed, provider, matched_okved=okved
-                        )
-                        self._pages += 1
-                        self._companies += linked_new
-                        await self._add_stats(pages=1, items=linked_new)
-                        await self._publish_progress(provider)
-                        await self._log(
-                            LogLevel.INFO,
-                            f"Checko: ОКВЭД {okved} — найдено {len(raw_records)}, "
-                            f"новых компаний: {linked_new}, обновлено: {updated}",
-                        )
                     successful_providers += 1
                 elif provider in {"productcenter", "proizvoditel_rf"}:
                     keywords = normalize_keywords(extra_keywords)

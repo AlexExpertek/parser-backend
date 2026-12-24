@@ -349,7 +349,7 @@ async def test_company_search_run_is_enqueued(api_env: ApiEnv) -> None:
             "company_search": {
                 "providers": ["checko"],
                 "okved_codes": ["23.20", "23.20.10"],
-                "region": "77",
+                "regions": ["77"],
             },
         },
     )
@@ -360,7 +360,7 @@ async def test_company_search_run_is_enqueued(api_env: ApiEnv) -> None:
         "providers": ["checko"],
         "okved_codes": ["23.20", "23.20.10"],
         "keywords": [],
-        "region": "77",
+        "regions": ["77"],
         "active_only": True,
     }
 
@@ -415,6 +415,20 @@ async def test_company_search_run_is_enqueued(api_env: ApiEnv) -> None:
         "алюминиевая лента",
         "теплоизоляция",
     ]
+    assert catalog_run.json()["params"]["regions"] == []
+    bad_region = await env.client.post(
+        f"{API}/runs",
+        headers=headers,
+        json={
+            "kind": "company_search",
+            "company_search": {
+                "providers": ["checko"],
+                "okved_codes": ["23.20"],
+                "regions": ["7"],
+            },
+        },
+    )
+    assert bad_region.status_code == 422
 
 
 async def test_companies_list_details_and_source_creation(api_env: ApiEnv) -> None:

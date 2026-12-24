@@ -77,7 +77,7 @@ async def test_company_search_service_upserts_and_deduplicates(
             params={
                 "providers": ["checko"],
                 "okved_codes": ["23.20", "23.20.10"],
-                "region": "77",
+                "regions": ["77"],
                 "active_only": True,
             },
             kind="company_search",

@@ -255,7 +255,7 @@ async def test_company_search_combines_all_three_providers_and_dedupes(
                     "providers": ["checko", "productcenter", "proizvoditel_rf"],
                     "okved_codes": ["23.20"],
                     "keywords": ["огнеупор"],
-                    "region": None,
+                    "regions": [],
                     "active_only": True,
                 },
                 kind="company_search",

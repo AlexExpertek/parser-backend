@@ -18,7 +18,7 @@ class CompanySearchParams(BaseModel):
     )
     okved_codes: list[str] = Field(default_factory=list)
     keywords: list[str] = Field(default_factory=list)
-    region: str | None = None
+    regions: list[str] = Field(default_factory=list)
     active_only: bool = True
 
     @field_validator("okved_codes", "keywords")
@@ -28,6 +28,20 @@ class CompanySearchParams(BaseModel):
         for value in values:
             cleaned = str(value).strip()
             if cleaned and cleaned not in result:
+                result.append(cleaned)
+        return result
+
+    @field_validator("regions")
+    @classmethod
+    def clean_regions(cls, values: list[str]) -> list[str]:
+        result: list[str] = []
+        for value in values:
+            cleaned = str(value).strip()
+            if not cleaned:
+                continue
+            if len(cleaned) != 2 or not cleaned.isdigit():
+                raise ValueError("Код региона должен состоять из двух цифр")
+            if cleaned not in result:
                 result.append(cleaned)
         return result
 

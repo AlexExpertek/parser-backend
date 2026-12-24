@@ -39,7 +39,7 @@ RAG, Битрикс24, рассылка и планировщик в текущ�
   РЕАЛИТ, Алюмет) загружается в БД при первом запуске; дальше источники управляются через
   REST API и UI (создание, редактирование, включение/отключение, удаление с защитой истории).
 - Компании: отдельная задача `company_search` ищет организации в **Checko API** по кодам ОКВЭД
-  (бесплатный тариф — 100 запросов/сутки, счётчик в Redis) и в каталогах **ProductCenter** и
+  и регионам (бесплатный тариф — 100 запросов/сутки, счётчик в Redis) и в каталогах **ProductCenter** и
   **Производитель.рф** через их sitemap по ключевым словам, переданным в задаче (транслитерация
   slug, парсинг карточек). Результаты сохраняются в `companies` с дедупликацией
   по ИНН/домену и связью с задачей (`run_companies`); контакты и сайт Checko догружаются
@@ -283,7 +283,7 @@ Application: AuthService, RunService, PipelineService, EventBus, ExportService
 ### `crawl_runs`
 `id`, `kind` (`crawl` | `company_search`), `status`, `trigger` (`manual`), `cancel_requested`, `pages_processed`, `items_found`, `errors_count`, `error_message`, `params` JSONB, `created_at`, `started_at`, `finished_at`.
 
-Для `company_search`: `params` содержит `providers`, `okved_codes`, `region`, `active_only`; `pages_processed` — количество запросов к Checko, `items_found` — количество компаний, привязанных к задаче.
+Для `company_search`: `params` содержит `providers`, `okved_codes`, `keywords`, `regions` (список кодов регионов; пусто — вся Россия), `active_only`; `pages_processed` — количество запросов к Checko/шагов по каталогам, `items_found` — количество компаний, привязанных к задаче.
 
 ### `companies`
 `id`, `inn` (unique nullable), `ogrn`, `name`, `full_name`, `status`, `okved_main`, `okved_codes` JSONB, `region`, `region_code`, `city`, `address`, `website`, `website_domain` (index), `emails` JSONB, `phones` JSONB, `origins` JSONB (список источников: `{provider, external_id, url}`), `source_id` FK SET NULL, `created_at`, `updated_at`.
@@ -324,7 +324,7 @@ Application: AuthService, RunService, PipelineService, EventBus, ExportService
 | GET | `/health/ready` | Проверка `SELECT 1` в PostgreSQL и `PING` Redis; 200 или 503 |
 | POST | `/auth/login` | `{username, password}` → `{access_token, token_type}`; 401 при ошибке |
 | GET | `/auth/me` | `{id, username}` |
-| POST | `/runs` | Создать задачу; для обхода — `{"source_keys": [...], "search_config": {...}}`, для поиска компаний — `{"kind": "company_search", "company_search": {"providers": ["checko", "productcenter", "proizvoditel_rf"], "okved_codes": [...], "keywords": [...], "region": "77", "active_only": true}}`; 201 `RunResponse`; 503 если очередь недоступна |
+| POST | `/runs` | Создать задачу; для обхода — `{"source_keys": [...], "search_config": {...}}`, для поиска компаний — `{"kind": "company_search", "company_search": {"providers": ["checko", "productcenter", "proizvoditel_rf"], "okved_codes": [...], "keywords": [...], "regions": ["77"], "active_only": true}}`; 201 `RunResponse`; 503 если очередь недоступна |
 | GET | `/runs?limit&offset` | `{items: RunResponse[], total, limit, offset}` |
 | GET | `/runs/{id}` | `RunResponse` или 404 |
 | POST | `/runs/{id}/cancel` | Выставляет `cancel_requested`, Redis-ключ отмены; возвращает запуск |
@@ -357,7 +357,7 @@ Application: AuthService, RunService, PipelineService, EventBus, ExportService
 `SourceResponse`: поля `sources` + `created_at/updated_at`.
 `SourceCreateRequest` / `SourceUpdateRequest`: `key` (латиница в нижнем регистре, цифры, `-`, `_`, до 100), `name`, `base_url` (`http/https`), `start_urls` (если пусто — `[base_url]`), `mode` (`auto`/`http`/`browser`), `max_pages` (1–100000 или null), `max_depth` (0–50 или null), `delay_seconds` (0–3600 или null), `obey_robots`, `include_patterns`, `exclude_patterns`, `product_link_patterns`, `selectors` (JSON-объект), `auth` (JSON-объект, валидируется по `SourceAuthConfig`), `enabled`.
 `CompanyResponse`: `id, inn, ogrn, name, full_name, status, okved_main, okved_codes, region, region_code, city, address, website, website_domain, emails, phones, origins, source_id, created_at, updated_at`.
-`CompanySearchParams`: `providers` (`checko` / `productcenter` / `proizvoditel_rf`, минимум 1), `okved_codes` (обязательны при выбранном Checko), `keywords` (обязательны при выбранных ProductCenter/Производитель.рф; передаются как есть, без автоматического маппинга по ОКВЭД), `region` (код региона), `active_only`.
+`CompanySearchParams`: `providers` (`checko` / `productcenter` / `proizvoditel_rf`, минимум 1), `okved_codes` (обязательны при выбранном Checko), `keywords` (обязательны при выбранных ProductCenter/Производитель.рф; передаются как есть, без автоматического маппинга по ОКВЭД), `regions` (список двухзначных кодов регионов; пусто — вся Россия; Checko делает отдельный запрос на каждый код ОКВЭД × регион), `active_only`.
 
 Swagger UI: `/docs`, ReDoc: `/redoc`, OpenAPI: `/openapi.json`.
 

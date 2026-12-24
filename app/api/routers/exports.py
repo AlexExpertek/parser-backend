@@ -10,6 +10,28 @@ from app.services.export_service import ExportService
 router = APIRouter(tags=["exports"])
 
 
+@router.get("/items/export")
+async def export_items(
+    run_id: int | None = Query(None),
+    source_id: int | None = Query(None),
+    q: str | None = Query(None),
+    format: str = Query("csv", pattern="^(csv|xlsx)$"),
+    session: AsyncSession = Depends(get_session),
+    _: User = Depends(get_current_user),
+) -> Response:
+    payload, filename, media_type = await ExportService(session).build_items(
+        format,
+        run_id=run_id,
+        source_id=source_id,
+        q=q,
+    )
+    return Response(
+        content=payload,
+        media_type=media_type,
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
 @router.get("/runs/{run_id}/export")
 async def export_run(
     run_id: int,

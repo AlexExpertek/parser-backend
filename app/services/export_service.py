@@ -28,8 +28,14 @@ class ExportService:
     def __init__(self, session: AsyncSession) -> None:
         self.items = ItemRepository(session)
 
-    async def _rows(self, run_id: int) -> list[list[object]]:
-        rows = await self.items.export_rows(run_id)
+    async def _rows(
+        self,
+        *,
+        run_id: int | None = None,
+        source_id: int | None = None,
+        q: str | None = None,
+    ) -> list[list[object]]:
+        rows = await self.items.export_rows(run_id=run_id, source_id=source_id, q=q)
         result: list[list[object]] = []
         for item, source_key, source_name in rows:
             result.append(
@@ -52,15 +58,19 @@ class ExportService:
             )
         return result
 
-    async def build(self, run_id: int, file_format: str) -> tuple[bytes, str, str]:
-        rows = await self._rows(run_id)
+    def _serialize(
+        self,
+        rows: list[list[object]],
+        file_format: str,
+        base_name: str,
+    ) -> tuple[bytes, str, str]:
         if file_format == "csv":
             buffer = io.StringIO()
             writer = csv.writer(buffer)
             writer.writerow(EXPORT_COLUMNS)
             writer.writerows(rows)
             payload = buffer.getvalue().encode("utf-8-sig")
-            return payload, f"run_{run_id}.csv", "text/csv; charset=utf-8"
+            return payload, f"{base_name}.csv", "text/csv; charset=utf-8"
         if file_format == "xlsx":
             from openpyxl import Workbook
 
@@ -74,7 +84,22 @@ class ExportService:
             workbook.save(buffer_bytes)
             return (
                 buffer_bytes.getvalue(),
-                f"run_{run_id}.xlsx",
+                f"{base_name}.xlsx",
                 "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
             )
         raise ValueError(f"Unsupported export format: {file_format}")
+
+    async def build(self, run_id: int, file_format: str) -> tuple[bytes, str, str]:
+        rows = await self._rows(run_id=run_id)
+        return self._serialize(rows, file_format, f"run_{run_id}")
+
+    async def build_items(
+        self,
+        file_format: str,
+        *,
+        run_id: int | None = None,
+        source_id: int | None = None,
+        q: str | None = None,
+    ) -> tuple[bytes, str, str]:
+        rows = await self._rows(run_id=run_id, source_id=source_id, q=q)
+        return self._serialize(rows, file_format, "items")

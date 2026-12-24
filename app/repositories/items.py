@@ -1,3 +1,5 @@
+from typing import Any
+
 from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -15,16 +17,14 @@ class ItemRepository:
         await self.session.flush()
         return items
 
-    async def list_items(
+    def _filter_conditions(
         self,
         *,
         run_id: int | None = None,
         source_id: int | None = None,
         q: str | None = None,
-        limit: int = 50,
-        offset: int = 0,
-    ) -> tuple[list[Item], int]:
-        conditions = []
+    ) -> list[Any]:
+        conditions: list[Any] = []
         if run_id is not None:
             conditions.append(Item.run_id == run_id)
         if source_id is not None:
@@ -40,6 +40,18 @@ class ItemRepository:
                     Item.url.ilike(pattern),
                 )
             )
+        return conditions
+
+    async def list_items(
+        self,
+        *,
+        run_id: int | None = None,
+        source_id: int | None = None,
+        q: str | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> tuple[list[Item], int]:
+        conditions = self._filter_conditions(run_id=run_id, source_id=source_id, q=q)
 
         count_stmt = select(func.count()).select_from(Item).where(*conditions)
         total = (await self.session.execute(count_stmt)).scalar_one()
@@ -47,11 +59,18 @@ class ItemRepository:
         items = list((await self.session.execute(stmt)).scalars().all())
         return items, int(total)
 
-    async def export_rows(self, run_id: int) -> list[tuple[Item, str, str]]:
+    async def export_rows(
+        self,
+        *,
+        run_id: int | None = None,
+        source_id: int | None = None,
+        q: str | None = None,
+    ) -> list[tuple[Item, str, str]]:
+        conditions = self._filter_conditions(run_id=run_id, source_id=source_id, q=q)
         stmt = (
             select(Item, Source.key, Source.name)
             .join(Source, Item.source_id == Source.id)
-            .where(Item.run_id == run_id)
+            .where(*conditions)
             .order_by(Item.id)
         )
         result = await self.session.execute(stmt)

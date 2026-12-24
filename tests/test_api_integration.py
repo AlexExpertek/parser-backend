@@ -384,6 +384,37 @@ async def test_company_search_run_is_enqueued(api_env: ApiEnv) -> None:
         json={"kind": "company_search", "company_search": {"okved_codes": []}},
     )
     assert empty_okved.status_code == 422
+    no_keywords = await env.client.post(
+        f"{API}/runs",
+        headers=headers,
+        json={
+            "kind": "company_search",
+            "company_search": {
+                "providers": ["productcenter"],
+                "okved_codes": [],
+                "keywords": [],
+            },
+        },
+    )
+    assert no_keywords.status_code == 422
+    catalog_run = await env.client.post(
+        f"{API}/runs",
+        headers=headers,
+        json={
+            "kind": "company_search",
+            "company_search": {
+                "providers": ["productcenter", "proizvoditel_rf"],
+                "okved_codes": [],
+                "keywords": [" алюминиевая лента ", "теплоизоляция", ""],
+            },
+        },
+    )
+    assert catalog_run.status_code == 201, catalog_run.text
+    assert catalog_run.json()["params"]["okved_codes"] == []
+    assert catalog_run.json()["params"]["keywords"] == [
+        "алюминиевая лента",
+        "теплоизоляция",
+    ]
 
 
 async def test_companies_list_details_and_source_creation(api_env: ApiEnv) -> None:

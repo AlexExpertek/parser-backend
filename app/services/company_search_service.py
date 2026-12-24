@@ -13,7 +13,7 @@ from app.repositories.logs import LogRepository
 from app.repositories.runs import RunRepository
 from app.services.catalog_search import (
     create_catalog_http_client,
-    keywords_for_okved,
+    normalize_keywords,
     search_productcenter,
     search_proizvoditel_rf,
 )
@@ -156,12 +156,11 @@ class CompanySearchService:
                         )
                     successful_providers += 1
                 elif provider in {"productcenter", "proizvoditel_rf"}:
-                    keywords = keywords_for_okved(okved_codes, extra_keywords)
+                    keywords = normalize_keywords(extra_keywords)
                     if not keywords:
                         await self._log(
                             LogLevel.WARNING,
-                            f"Провайдер {provider}: нет ключевых слов для каталога "
-                            "(добавьте ОКВЭД 23.20 или укажите keywords)",
+                            f"Провайдер {provider}: не указаны ключевые слова для каталога",
                         )
                         continue
                     title = (

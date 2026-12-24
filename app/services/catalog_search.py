@@ -15,13 +15,6 @@ PRODUCTCENTER_BASE = "https://productcenter.ru"
 PROIZVODITEL_BASE = "https://xn--b1aedfedwrdfl5a6k.xn--p1ai"
 MAX_CATALOG_COMPANIES = 50
 
-# Соответствие кодов ОКВЭД-2 ключевым словам для каталогов без поиска по ОКВЭД.
-OKVED_KEYWORDS: tuple[tuple[str, tuple[str, ...]], ...] = (
-    ("23.20", ("огнеупор",)),
-    ("24.42", ("алюмин",)),
-    ("46.72", ("металлопрокат",)),
-)
-
 _TRANSLIT: dict[str, str] = {
     "а": "a",
     "б": "b",
@@ -79,27 +72,30 @@ class CatalogSearchError(RuntimeError):
     pass
 
 
-def keywords_for_okved(
-    okved_codes: Iterable[str], extra_keywords: Iterable[str] = ()
-) -> list[str]:
+def normalize_keywords(keywords: Iterable[str]) -> list[str]:
     result: list[str] = []
     seen: set[str] = set()
-
-    def add(term: str) -> None:
-        value = term.strip().lower()
-        if value and value.casefold() not in seen:
-            seen.add(value.casefold())
+    for keyword in keywords:
+        value = str(keyword).strip().lower()
+        if value and value not in seen:
+            seen.add(value)
             result.append(value)
-
-    for keyword in extra_keywords:
-        add(str(keyword))
-    for code in okved_codes:
-        normalized = str(code).strip()
-        for prefix, keywords in OKVED_KEYWORDS:
-            if normalized.startswith(prefix):
-                for keyword in keywords:
-                    add(keyword)
     return result
+
+
+def _word_slug_pattern(word: str) -> str:
+    variants: list[str] = []
+    max_trim = min(3, max(0, len(word) - 3))
+    for trim in range(0, max_trim + 1):
+        stem = word[: len(word) - trim] if trim else word
+        if len(stem) < 3:
+            continue
+        piece = "".join(_TRANSLIT.get(char, re.escape(char)) for char in stem)
+        if piece not in variants:
+            variants.append(piece)
+    if not variants:
+        return re.escape(word)
+    return f"(?:{'|'.join(variants)})[a-z]*"
 
 
 def _keyword_patterns(keywords: Iterable[str]) -> list[re.Pattern[str]]:
@@ -110,8 +106,7 @@ def _keyword_patterns(keywords: Iterable[str]) -> list[re.Pattern[str]]:
             continue
         parts: list[str] = []
         for word in words:
-            piece = "".join(_TRANSLIT.get(char, re.escape(char)) for char in word)
-            parts.append(piece)
+            parts.append(_word_slug_pattern(word))
         patterns.append(re.compile(r"[-_/]*".join(parts), re.IGNORECASE))
     return patterns
 

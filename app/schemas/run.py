@@ -1,7 +1,7 @@
 from datetime import datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from app.parser.config import KeywordConfig
 
@@ -13,11 +13,34 @@ def _default_providers() -> list[CompanySearchProvider]:
 
 
 class CompanySearchParams(BaseModel):
-    providers: list[CompanySearchProvider] = Field(default_factory=_default_providers)
-    okved_codes: list[str] = Field(min_length=1)
+    providers: list[CompanySearchProvider] = Field(
+        default_factory=_default_providers, min_length=1
+    )
+    okved_codes: list[str] = Field(default_factory=list)
     keywords: list[str] = Field(default_factory=list)
     region: str | None = None
     active_only: bool = True
+
+    @field_validator("okved_codes", "keywords")
+    @classmethod
+    def clean_list(cls, values: list[str]) -> list[str]:
+        result: list[str] = []
+        for value in values:
+            cleaned = str(value).strip()
+            if cleaned and cleaned not in result:
+                result.append(cleaned)
+        return result
+
+    @model_validator(mode="after")
+    def validate_search_sources(self) -> "CompanySearchParams":
+        if "checko" in self.providers and not self.okved_codes:
+            raise ValueError("Для поиска в Checko укажите хотя бы один код ОКВЭД")
+        catalog_providers = {"productcenter", "proizvoditel_rf"}
+        if catalog_providers.intersection(self.providers) and not self.keywords:
+            raise ValueError(
+                "Для поиска в ProductCenter/Производитель.рф укажите ключевые слова"
+            )
+        return self
 
 
 class RunCreateRequest(BaseModel):

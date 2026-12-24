@@ -40,8 +40,8 @@ RAG, Битрикс24, рассылка и планировщик в текущ�
   REST API и UI (создание, редактирование, включение/отключение, удаление с защитой истории).
 - Компании: отдельная задача `company_search` ищет организации в **Checko API** по кодам ОКВЭД
   (бесплатный тариф — 100 запросов/сутки, счётчик в Redis) и в каталогах **ProductCenter** и
-  **Производитель.рф** через их sitemap (ключевые слова по ОКВЭД, например 23.20 → «огнеупор»;
-  транслитерация slug, парсинг карточек). Результаты сохраняются в `companies` с дедупликацией
+  **Производитель.рф** через их sitemap по ключевым словам, переданным в задаче (транслитерация
+  slug, парсинг карточек). Результаты сохраняются в `companies` с дедупликацией
   по ИНН/домену и связью с задачей (`run_companies`); контакты и сайт Checko догружаются
   по кнопке (`/company`, 1 запрос), затем из сайта компании создаётся источник парсера.
 - Поля товара: наименование, артикул, e-mail, телефон, описание, характеристики, URL страницы,
@@ -357,7 +357,7 @@ Application: AuthService, RunService, PipelineService, EventBus, ExportService
 `SourceResponse`: поля `sources` + `created_at/updated_at`.
 `SourceCreateRequest` / `SourceUpdateRequest`: `key` (латиница в нижнем регистре, цифры, `-`, `_`, до 100), `name`, `base_url` (`http/https`), `start_urls` (если пусто — `[base_url]`), `mode` (`auto`/`http`/`browser`), `max_pages` (1–100000 или null), `max_depth` (0–50 или null), `delay_seconds` (0–3600 или null), `obey_robots`, `include_patterns`, `exclude_patterns`, `product_link_patterns`, `selectors` (JSON-объект), `auth` (JSON-объект, валидируется по `SourceAuthConfig`), `enabled`.
 `CompanyResponse`: `id, inn, ogrn, name, full_name, status, okved_main, okved_codes, region, region_code, city, address, website, website_domain, emails, phones, origins, source_id, created_at, updated_at`.
-`CompanySearchParams`: `providers` (`checko` / `productcenter` / `proizvoditel_rf`), `okved_codes` (минимум 1), `keywords` (опционально; для каталогов можно задать вручную, иначе берутся из соответствия ОКВЭД, например 23.20 → «огнеупор»), `region` (код региона), `active_only`.
+`CompanySearchParams`: `providers` (`checko` / `productcenter` / `proizvoditel_rf`, минимум 1), `okved_codes` (обязательны при выбранном Checko), `keywords` (обязательны при выбранных ProductCenter/Производитель.рф; передаются как есть, без автоматического маппинга по ОКВЭД), `region` (код региона), `active_only`.
 
 Swagger UI: `/docs`, ReDoc: `/redoc`, OpenAPI: `/openapi.json`.
 
@@ -553,7 +553,7 @@ uv run playwright install chromium   # один раз, при необходи�
 - настройки поиска: seed v1 при `GET /search-settings`, `PUT` создаёт новую активную версию, `GET /history` содержит все версии, `POST /{version}/restore` создаёт новую версию, `POST /preview` возвращает совпадение/скоринг, пустые правила → 422; все эндпоинты защищены JWT;
 - запуски: `POST /runs` (201, задача помещается в фейковый ARQ pool, в `params` сохраняются `search_config` и версия словаря), `GET /runs`, `GET /runs/{id}`, `POST /runs/{id}/cancel`;
 - компании: `POST /runs` с `kind=company_search` (очередь `run_company_search_job`), `CompanySearchService` с фейковым Checko (upsert и дедупликация по ИНН, `run_companies`, статистика, логи, ошибки → `failed`), клиент Checko (парсинг, параметры запроса, дневной лимит в Redis, отсутствие ключа), `GET /companies`, `POST /companies/{id}/enrich`, `POST /companies/{id}/source`;
-- каталоги ProductCenter и Производитель.рф (`tests/test_catalog_search.py`): ключевые слова по ОКВЭД (23.20 → «огнеупор»), sitemap-поиск по транслитерированным slug, парсинг карточек (ИНН/ОГРН/сайт/контакты/город), объединение и дедупликация с Checko по ИНН/домену в одной задаче.
+- каталоги ProductCenter и Производитель.рф (`tests/test_catalog_search.py`): нормализация ключевых слов из задачи, sitemap-поиск по транслитерированным slug, парсинг карточек (ИНН/ОГРН/сайт/контакты/город), объединение и дедупликация с Checko по ИНН/домену в одной задаче; валидация обязательности `okved_codes` для Checko и `keywords` для каталогов.
 
 ### Интеграционные тесты Pipeline
 

@@ -12,7 +12,7 @@ from app.services.catalog_search import (
     PRODUCTCENTER_BASE,
     PROIZVODITEL_BASE,
     _keyword_patterns,
-    keywords_for_okved,
+    normalize_keywords,
     search_productcenter,
     search_proizvoditel_rf,
 )
@@ -41,9 +41,11 @@ class FakeHttpClient:
 
 
 def test_keywords_and_slug_patterns() -> None:
-    assert keywords_for_okved(["23.20"]) == ["огнеупор"]
-    assert keywords_for_okved(["23.20.10"], ["шамот", "ОГНЕУПОР"]) == ["шамот", "огнеупор"]
-    assert keywords_for_okved(["99.99"]) == []
+    assert normalize_keywords([" огнеупор ", "ОГНЕУПОР", "шамот", ""]) == [
+        "огнеупор",
+        "шамот",
+    ]
+    assert normalize_keywords([]) == []
 
     patterns = _keyword_patterns(["огнеупор"])
     assert len(patterns) == 1
@@ -252,7 +254,7 @@ async def test_company_search_combines_all_three_providers_and_dedupes(
                 params={
                     "providers": ["checko", "productcenter", "proizvoditel_rf"],
                     "okved_codes": ["23.20"],
-                    "keywords": [],
+                    "keywords": ["огнеупор"],
                     "region": None,
                     "active_only": True,
                 },

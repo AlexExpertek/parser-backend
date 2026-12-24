@@ -46,11 +46,24 @@ class SourceConfig(BaseModel):
     enabled: bool = True
 
 
+class WeightedTerm(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    term: str
+    weight: float = 5.0
+
+
 class KeywordConfig(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
     terms: list[str] = Field(default_factory=list)
     stop_words: list[str] = Field(default_factory=list)
+    priority_phrases: list[WeightedTerm] = Field(default_factory=list)
+    material_terms: list[str] = Field(default_factory=list)
+    product_terms: list[str] = Field(default_factory=list)
+    material_product_weight: float = 4.0
+    boost_terms: list[str] = Field(default_factory=list)
+    boost_weight: float = 1.0
 
 
 def _resolve_path(path: Path) -> Path:

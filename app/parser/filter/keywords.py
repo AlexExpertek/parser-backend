@@ -8,7 +8,12 @@ from app.parser.config import KeywordConfig
 from app.parser.models import KeywordMatch
 
 _TOKEN_RE = re.compile(r"[A-Za-zА-Яа-яЁё0-9]+")
+_PHRASE_TOKEN_RE = re.compile(r"[A-Za-zА-Яа-яЁё0-9]+(?:[.,\-][A-Za-zА-Яа-яЁё0-9]+)*")
 _MORPH = pymorphy3.MorphAnalyzer()
+
+# Field weights for priority phrases and legacy terms.
+_NAME_WEIGHT = 1.5
+_TEXT_WEIGHT = 1.0
 
 
 @lru_cache(maxsize=200_000)
@@ -25,6 +30,23 @@ def _lemmatize(text: str) -> set[str]:
     return {_lemma(token) for token in _tokens(text)}
 
 
+def _phrase_lemmas(text: str) -> list[str]:
+    """Ordered lemmas for phrase matching; keeps numbers/codes/gost tokens intact."""
+    tokens = [token.lower() for token in _PHRASE_TOKEN_RE.findall(text)]
+    return [_lemma(token) for token in tokens]
+
+
+def _match_sequence(haystack: list[str], needle: list[str]) -> bool:
+    if not needle or len(needle) > len(haystack):
+        return False
+    first = needle[0]
+    size = len(needle)
+    for index in range(len(haystack) - size + 1):
+        if haystack[index] == first and haystack[index : index + size] == needle:
+            return True
+    return False
+
+
 def _characteristics_text(characteristics: dict[str, Any]) -> str:
     parts: list[str] = []
     for key, value in characteristics.items():
@@ -38,6 +60,7 @@ def _characteristics_text(characteristics: dict[str, Any]) -> str:
 
 class KeywordMatcher:
     def __init__(self, config: KeywordConfig):
+        # Legacy flat terms (kept for backward compatibility with simple configs).
         self.terms = [term.strip() for term in config.terms if term and term.strip()]
         self.stop_words = {word.strip().lower() for word in config.stop_words if word.strip()}
         self._term_lemmas: dict[str, list[str]] = {}
@@ -45,6 +68,34 @@ class KeywordMatcher:
         for term in self.terms:
             lemma = _lemma(term.lower())
             self._term_lemmas.setdefault(lemma, []).append(term)
+
+        # Priority phrases: list of (configured term, lemma sequence, weight).
+        self._priority_phrases: list[tuple[str, list[str], float]] = []
+        for item in config.priority_phrases:
+            term = item.term.strip()
+            sequence = _phrase_lemmas(term)
+            if term and sequence:
+                self._priority_phrases.append((term, sequence, float(item.weight)))
+
+        # Material + product composition: material and product must both be present.
+        self._material_terms = self._prepare_terms(config.material_terms)
+        self._product_terms = self._prepare_terms(config.product_terms)
+        self._material_product_weight = float(config.material_product_weight)
+
+        # Boosts (alloys, coatings, standards, industries) only increase score
+        # and never qualify an item on their own.
+        self._boost_terms = self._prepare_terms(config.boost_terms)
+        self._boost_weight = float(config.boost_weight)
+
+    @staticmethod
+    def _prepare_terms(terms: list[str]) -> list[tuple[str, list[str]]]:
+        prepared: list[tuple[str, list[str]]] = []
+        for raw in terms:
+            term = raw.strip()
+            sequence = _phrase_lemmas(term)
+            if term and sequence:
+                prepared.append((term, sequence))
+        return prepared
 
     @classmethod
     def from_config(cls, config: KeywordConfig) -> "KeywordMatcher":
@@ -73,12 +124,26 @@ class KeywordMatcher:
             matched.append(term)
         return matched
 
-    def match(
+    @staticmethod
+    def _boost_matches(field_lemmas: list[str], needle: list[str]) -> bool:
+        if not needle:
+            return False
+        if len(needle) > 1:
+            return _match_sequence(field_lemmas, needle)
+        term = needle[0]
+        if term in field_lemmas:
+            return True
+        # Alloy/state codes like АД31 in АД31Т1, АМг2 in АМг2М.
+        return len(term) >= 3 and any(token.startswith(term) for token in field_lemmas)
+
+    def _legacy_match(
         self,
         name: str | None,
         description: str | None,
-        characteristics: dict[str, Any] | None = None,
-    ) -> KeywordMatch:
+        characteristics: dict[str, Any] | None,
+    ) -> tuple[list[str], float]:
+        if not self.terms:
+            return [], 0.0
         fields = [
             (name or "", 2.0),
             (description or "", 1.0),
@@ -94,4 +159,89 @@ class KeywordMatcher:
                     seen.add(term)
                     matched.append(term)
                 score += weight
-        return KeywordMatch(keywords=matched, score=score)
+        return matched, score
+
+    def match(
+        self,
+        name: str | None,
+        description: str | None,
+        characteristics: dict[str, Any] | None = None,
+    ) -> KeywordMatch:
+        # Ordered lemma sequences per field with field weights.
+        fields: list[tuple[list[str], float]] = [
+            (_phrase_lemmas(name or ""), _NAME_WEIGHT),
+            (_phrase_lemmas(description or ""), _TEXT_WEIGHT),
+            (_phrase_lemmas(_characteristics_text(characteristics or {})), _TEXT_WEIGHT),
+        ]
+        name_lemmas = fields[0][0]
+
+        keywords: list[str] = []
+        seen: set[str] = set()
+
+        def add_keyword(value: str) -> None:
+            if value not in seen:
+                seen.add(value)
+                keywords.append(value)
+
+        score = 0.0
+        base_matched = False
+
+        # 1. Priority phrases (алюминиевая лента, алюминиевая лента АД31, ...).
+        for term, sequence, weight in self._priority_phrases:
+            hit_weights = [
+                field_weight
+                for field_lemmas, field_weight in fields
+                if _match_sequence(field_lemmas, sequence)
+            ]
+            if hit_weights:
+                add_keyword(term)
+                score += weight * sum(hit_weights)
+                base_matched = True
+
+        # 2. Composition fallback: material AND product anywhere in the item.
+        if not base_matched and self._material_terms and self._product_terms:
+            material_hits = [
+                term
+                for term, sequence in self._material_terms
+                if any(_match_sequence(field_lemmas, sequence) for field_lemmas, _ in fields)
+            ]
+            product_hits = [
+                term
+                for term, sequence in self._product_terms
+                if any(_match_sequence(field_lemmas, sequence) for field_lemmas, _ in fields)
+            ]
+            if material_hits and product_hits:
+                for term in material_hits:
+                    add_keyword(term)
+                for term in product_hits:
+                    add_keyword(term)
+                name_has_material = any(
+                    _match_sequence(name_lemmas, sequence) for _, sequence in self._material_terms
+                )
+                name_has_product = any(
+                    _match_sequence(name_lemmas, sequence) for _, sequence in self._product_terms
+                )
+                name_multiplier = _NAME_WEIGHT if name_has_material and name_has_product else 1.0
+                score += self._material_product_weight * name_multiplier
+                base_matched = True
+
+        # 3. Legacy flat terms always work as before (OR over configured terms).
+        legacy_keywords, legacy_score = self._legacy_match(name, description, characteristics)
+        if legacy_keywords:
+            for term in legacy_keywords:
+                add_keyword(term)
+            score += legacy_score
+            base_matched = True
+
+        # 4. Boosts only add weight to an already matched item.
+        if base_matched:
+            boost_hits: list[str] = []
+            for term, sequence in self._boost_terms:
+                if any(self._boost_matches(field_lemmas, sequence) for field_lemmas, _ in fields):
+                    boost_hits.append(term)
+                    add_keyword(term)
+            score += self._boost_weight * len(boost_hits)
+
+        if not base_matched:
+            return KeywordMatch(keywords=[], score=0.0)
+        return KeywordMatch(keywords=keywords, score=round(score, 4))

@@ -33,6 +33,23 @@ def test_extract_fallback_page() -> None:
     assert "+78127654321" in item.phones
 
 
+def test_extract_fallback_keeps_visible_text_with_meta_description() -> None:
+    html = """
+    <html><head>
+      <meta name="description" content="Металлургическая доска объявлений">
+      <title>Доска объявлений</title>
+    </head><body>
+      <h1>Доска объявлений</h1>
+      <div class="listing">Лист алюминиевый квинтет 1,2х1200х3000</div>
+    </body></html>
+    """
+    items = extract_items(html, "https://metaprom.ru/board-metal/")
+    assert len(items) == 1
+    description = items[0].description or ""
+    assert "Металлургическая доска объявлений" in description
+    assert "Лист алюминиевый" in description
+
+
 def test_extract_with_selectors() -> None:
     html = """
     <div class="product">

@@ -271,11 +271,21 @@ def extract_items(
     if not name:
         return []
 
-    description = (
-        _meta_content(soup, name="description")
-        or _meta_content(soup, prop="og:description")
-        or visible_text[:MAX_DESCRIPTION_LENGTH]
-    )
+    meta_description = _meta_content(soup, name="description")
+    og_description = _meta_content(soup, prop="og:description")
+    description_parts: list[str] = []
+    for part in (meta_description, og_description):
+        if part and part not in description_parts:
+            description_parts.append(part)
+    description = " ".join(description_parts)
+    available = MAX_DESCRIPTION_LENGTH - (len(description) + 1 if description else 0)
+    if available > 0:
+        visible_excerpt = visible_text[:available].strip()
+        if visible_excerpt:
+            if description:
+                description = f"{description} {visible_excerpt}".strip()
+            else:
+                description = visible_excerpt
     if len(description) > MAX_DESCRIPTION_LENGTH:
         description = description[:MAX_DESCRIPTION_LENGTH].rstrip() + "…"
 

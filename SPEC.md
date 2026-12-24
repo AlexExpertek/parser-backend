@@ -38,6 +38,10 @@ RAG, Битрикс24, рассылка и планировщик в текущ�
 - Источники: стартовый список в `config/sources.yaml` (Метапром, КУМЗ, РУСАЛ, Металлсервис,
   РЕАЛИТ, Алюмет) загружается в БД при первом запуске; дальше источники управляются через
   REST API и UI (создание, редактирование, включение/отключение, удаление с защитой истории).
+- Компании: отдельная задача `company_search` ищет организации в Checko API по кодам ОКВЭД
+  (бесплатный тариф — 100 запросов/сутки, счётчик в Redis), сохраняет их в `companies`
+  с дедупликацией по ИНН и связью с задачей (`run_companies`); контакты и сайт догружаются
+  по кнопке (`/company`, 1 запрос), затем из сайта компании создаётся источник парсера.
 - Поля товара: наименование, артикул, e-mail, телефон, описание, характеристики, URL страницы,
   источник, ключевые слова, скоринг (взвешенные баллы).
 - Несколько e-mail/телефонов на странице: сохраняются все уникальные (в `emails`/`phones`), первые значения — также в `email`/`phone`.
@@ -275,7 +279,15 @@ Application: AuthService, RunService, PipelineService, EventBus, ExportService
 Стартовые данные загружаются из `config/sources.yaml` только если таблица пуста (первый запуск). Дальше источник хранится в БД и управляется через API `GET/POST/PUT/DELETE /sources` (CRUD в UI); `pipeline_service` и `sync_configs` больше не перезаписывают правки из YAML.
 
 ### `crawl_runs`
-`id`, `status`, `trigger` (`manual`), `cancel_requested`, `pages_processed`, `items_found`, `errors_count`, `error_message`, `params` JSONB, `created_at`, `started_at`, `finished_at`.
+`id`, `kind` (`crawl` | `company_search`), `status`, `trigger` (`manual`), `cancel_requested`, `pages_processed`, `items_found`, `errors_count`, `error_message`, `params` JSONB, `created_at`, `started_at`, `finished_at`.
+
+Для `company_search`: `params` содержит `providers`, `okved_codes`, `region`, `active_only`; `pages_processed` — количество запросов к Checko, `items_found` — количество компаний, привязанных к задаче.
+
+### `companies`
+`id`, `inn` (unique nullable), `ogrn`, `name`, `full_name`, `status`, `okved_main`, `okved_codes` JSONB, `region`, `region_code`, `city`, `address`, `website`, `website_domain` (index), `emails` JSONB, `phones` JSONB, `origins` JSONB (список источников: `{provider, external_id, url}`), `source_id` FK SET NULL, `created_at`, `updated_at`.
+
+### `run_companies`
+`run_id` FK CASCADE, `company_id` FK CASCADE, `provider`, `matched_okved`, `created_at`; PK (`run_id`, `company_id`). Связывает компании с задачей поиска и обеспечивает дедупликацию в выдаче задачи.
 
 ### `pages`
 `id`, `run_id` FK CASCADE, `source_id` FK CASCADE, `url`, `final_url`, `status_code`, `fetch_mode`, `depth`, `content_hash`, `raw_path`, `is_relevant`, `created_at`.
@@ -310,7 +322,7 @@ Application: AuthService, RunService, PipelineService, EventBus, ExportService
 | GET | `/health/ready` | Проверка `SELECT 1` в PostgreSQL и `PING` Redis; 200 или 503 |
 | POST | `/auth/login` | `{username, password}` → `{access_token, token_type}`; 401 при ошибке |
 | GET | `/auth/me` | `{id, username}` |
-| POST | `/runs` | Создать запуск; тело `{"source_keys": [...], "search_config": {...}}` (оба опциональны); 201 `RunResponse`; 503 если очередь недоступна |
+| POST | `/runs` | Создать задачу; для обхода — `{"source_keys": [...], "search_config": {...}}`, для поиска компаний — `{"kind": "company_search", "company_search": {"providers": ["checko"], "okved_codes": [...], "region": "77", "active_only": true}}`; 201 `RunResponse`; 503 если очередь недоступна |
 | GET | `/runs?limit&offset` | `{items: RunResponse[], total, limit, offset}` |
 | GET | `/runs/{id}` | `RunResponse` или 404 |
 | POST | `/runs/{id}/cancel` | Выставляет `cancel_requested`, Redis-ключ отмены; возвращает запуск |
@@ -322,6 +334,10 @@ Application: AuthService, RunService, PipelineService, EventBus, ExportService
 | GET | `/sources/{id}` | Источник по ID; 404 если нет |
 | PUT | `/sources/{id}` | Полностью обновить источник (`SourceUpdateRequest`); 404/409/422 |
 | DELETE | `/sources/{id}` | Удалить источник; 204; 404 если нет; 409 если у него уже есть страницы/товары (защита истории) |
+| GET | `/companies?run_id&q&region&has_website&limit&offset` | Список сохранённых компаний (поиск по названию/ИНН/сайту, фильтры, привязка к задаче через `run_id`) |
+| GET | `/companies/{id}` | Карточка компании; 404 если нет |
+| POST | `/companies/{id}/enrich` | Загрузить контакты и сайт через Checko `/company` (тратит 1 запрос из дневного лимита); 429/502/503 при ошибках Checko |
+| POST | `/companies/{id}/source` | Создать источник парсера из сайта компании (ключ `co-{ИНН}`, включает `include_patterns` по домену); 201 `SourceResponse`; 400 если сайт не указан |
 | GET | `/runs/{id}/export?format=csv\|xlsx` | Файл с `Content-Disposition: attachment`; 404 если запуска нет |
 | GET | `/items/export?run_id&source_id&q&format=csv\|xlsx` | Файл экспорта товаров по фильтрам (`items.csv`/`items.xlsx`) |
 | GET | `/search-settings` | Активная версия глобального словаря + метаданные |
@@ -332,12 +348,14 @@ Application: AuthService, RunService, PipelineService, EventBus, ExportService
 
 Ограничения пагинации: `limit` для `/runs` 1–100, для items 1–500, offset ≥ 0, логи 1–1000.
 
-`RunResponse`: `id, status, trigger, cancel_requested, pages_processed, items_found, errors_count, error_message, params, created_at, started_at, finished_at`.
+`RunResponse`: `id, kind, status, trigger, cancel_requested, pages_processed, items_found, errors_count, error_message, params, created_at, started_at, finished_at`.
 
 `ItemResponse`: `id, run_id, source_id, page_id, url, name, article, email, phone, emails, phones, description, characteristics, keywords, score, created_at`.
 
 `SourceResponse`: поля `sources` + `created_at/updated_at`.
 `SourceCreateRequest` / `SourceUpdateRequest`: `key` (латиница в нижнем регистре, цифры, `-`, `_`, до 100), `name`, `base_url` (`http/https`), `start_urls` (если пусто — `[base_url]`), `mode` (`auto`/`http`/`browser`), `max_pages` (1–100000 или null), `max_depth` (0–50 или null), `delay_seconds` (0–3600 или null), `obey_robots`, `include_patterns`, `exclude_patterns`, `product_link_patterns`, `selectors` (JSON-объект), `auth` (JSON-объект, валидируется по `SourceAuthConfig`), `enabled`.
+`CompanyResponse`: `id, inn, ogrn, name, full_name, status, okved_main, okved_codes, region, region_code, city, address, website, website_domain, emails, phones, origins, source_id, created_at, updated_at`.
+`CompanySearchParams`: `providers` (пока `["checko"]`), `okved_codes` (минимум 1), `region` (код региона), `active_only`.
 
 Swagger UI: `/docs`, ReDoc: `/redoc`, OpenAPI: `/openapi.json`.
 
@@ -399,6 +417,9 @@ Swagger UI: `/docs`, ReDoc: `/redoc`, OpenAPI: `/openapi.json`.
 | `DEFAULT_MAX_PAGES` | 500 |
 | `DEFAULT_MAX_DEPTH` | 5 |
 | `DEFAULT_DELAY_SECONDS` | 1.0 |
+| `CHECKO_API_KEY` | пусто; API-ключ Checko из личного кабинета (нужен для поиска компаний и enrich) |
+| `CHECKO_BASE_URL` | `https://api.checko.ru/v2` |
+| `CHECKO_DAILY_LIMIT` | 100 (счётчик `checko:requests:YYYY-MM-DD` в Redis, TTL 2 суток) |
 
 `.env` исключён из git; в репозитории есть `.env.example`.
 
@@ -521,14 +542,15 @@ uv run playwright install chromium   # один раз, при необходи�
 
 ### Интеграционные тесты API
 
-`tests/test_api_integration.py` — FastAPI-приложение через `httpx.ASGITransport` с тестовой PostgreSQL:
+`tests/test_api_integration.py`, `tests/test_companies_integration.py` — FastAPI-приложение через `httpx.ASGITransport` с тестовой PostgreSQL:
 
 - отдельная временная схема PostgreSQL (имя уникально на тест, создаётся из `Base.metadata`, удаляется `DROP SCHEMA ... CASCADE`; схема `public` и рабочие данные не затрагиваются);
 - зависимости `get_session`, `get_settings`, `get_redis`, `get_arq_pool` переопределяются; Redis и ARQ-очередь — фейки (без реального worker и Redis);
 - авторизация: `POST /auth/login` (200/401), `/auth/me`, доступ без токена/с неверным токеном → 401;
 - источники: `POST /sources` (201, дубликат `key` → 409, невалидный payload → 422), `GET /sources`, `GET /sources/{id}`, `PUT /sources/{id}`, `DELETE /sources/{id}` (204); удаление источника с существующими `pages`/`items` → 409 (защита истории);
 - настройки поиска: seed v1 при `GET /search-settings`, `PUT` создаёт новую активную версию, `GET /history` содержит все версии, `POST /{version}/restore` создаёт новую версию, `POST /preview` возвращает совпадение/скоринг, пустые правила → 422; все эндпоинты защищены JWT;
-- запуски: `POST /runs` (201, задача помещается в фейковый ARQ pool, в `params` сохраняются `search_config` и версия словаря), `GET /runs`, `GET /runs/{id}`, `POST /runs/{id}/cancel`.
+- запуски: `POST /runs` (201, задача помещается в фейковый ARQ pool, в `params` сохраняются `search_config` и версия словаря), `GET /runs`, `GET /runs/{id}`, `POST /runs/{id}/cancel`;
+- компании: `POST /runs` с `kind=company_search` (очередь `run_company_search_job`), `CompanySearchService` с фейковым Checko (upsert и дедупликация по ИНН, `run_companies`, статистика, логи, ошибки → `failed`), клиент Checko (парсинг, параметры запроса, дневной лимит в Redis, отсутствие ключа), `GET /companies`, `POST /companies/{id}/enrich`, `POST /companies/{id}/source`.
 
 ### Интеграционные тесты Pipeline
 

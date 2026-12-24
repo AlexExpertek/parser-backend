@@ -47,25 +47,37 @@ class RunService:
         trigger: str = "manual",
         source_keys: list[str] | None = None,
         search_config: KeywordConfig | None = None,
+        kind: str = "crawl",
+        company_search: dict[str, Any] | None = None,
     ) -> CrawlRun:
         if self.arq_pool is None:
             raise EnqueueError("Task queue is not configured")
         params: dict[str, Any] = {}
-        if source_keys:
-            params["source_keys"] = source_keys
-        search_service = SearchSettingsService(self.session, self.settings)
-        if search_config is not None:
-            params["search_config"] = search_config.model_dump(mode="json")
-            params["search_source"] = "override"
+        if kind == "company_search":
+            search_params = company_search or {}
+            params["providers"] = search_params.get("providers") or ["checko"]
+            params["okved_codes"] = search_params.get("okved_codes") or []
+            params["region"] = search_params.get("region")
+            params["active_only"] = bool(search_params.get("active_only", True))
+            job_function = "run_company_search_job"
         else:
-            active_setting = await search_service.ensure_active()
-            params["search_config"] = active_setting.config
-            params["search_settings_version"] = active_setting.version
-            params["search_source"] = "global"
-        run = await self.runs.create(trigger=trigger, params=params)
+            kind = "crawl"
+            if source_keys:
+                params["source_keys"] = source_keys
+            search_service = SearchSettingsService(self.session, self.settings)
+            if search_config is not None:
+                params["search_config"] = search_config.model_dump(mode="json")
+                params["search_source"] = "override"
+            else:
+                active_setting = await search_service.ensure_active()
+                params["search_config"] = active_setting.config
+                params["search_settings_version"] = active_setting.version
+                params["search_source"] = "global"
+            job_function = "run_parser_job"
+        run = await self.runs.create(trigger=trigger, params=params, kind=kind)
         try:
             await self.arq_pool.enqueue_job(
-                "run_parser_job",
+                job_function,
                 run.id,
                 _job_id=f"run-{run.id}",
             )

@@ -13,9 +13,13 @@ class RunRepository:
         self.session = session
 
     async def create(
-        self, trigger: str = "manual", params: dict[str, Any] | None = None
+        self,
+        trigger: str = "manual",
+        params: dict[str, Any] | None = None,
+        kind: str = "crawl",
     ) -> CrawlRun:
         run = CrawlRun(
+            kind=kind,
             status=RunStatus.QUEUED.value,
             trigger=trigger,
             params=params or {},

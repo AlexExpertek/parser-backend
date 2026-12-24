@@ -38,6 +38,8 @@ class FakeRedis:
         self.published: list[tuple[str, str]] = []
 
     async def get(self, key: str) -> Any:
+        if key in self.counters:
+            return str(self.counters[key])
         return self.values.get(key)
 
     async def set(self, key: str, value: Any, ex: int | None = None) -> bool:
@@ -46,6 +48,7 @@ class FakeRedis:
 
     async def incr(self, key: str) -> int:
         self.counters[key] = self.counters.get(key, 0) + 1
+        self.values[key] = str(self.counters[key])
         return self.counters[key]
 
     async def exists(self, key: str) -> int:
@@ -54,6 +57,9 @@ class FakeRedis:
     async def publish(self, channel: str, message: str) -> int:
         self.published.append((channel, message))
         return 1
+
+    async def expire(self, key: str, seconds: int) -> bool:
+        return True
 
     async def aclose(self) -> None:
         return None
@@ -92,6 +98,7 @@ async def test_db(tmp_path: Path) -> AsyncIterator[TestDatabase]:
             "default_delay_seconds": 0.0,
             "sources_config_path": BACKEND_ROOT / "config" / "sources.yaml",
             "keywords_config_path": BACKEND_ROOT / "config" / "keywords.yaml",
+            "checko_api_key": "test-checko-key",
         }
     )
     schema = f"pytest_parser_{uuid4().hex[:12]}"

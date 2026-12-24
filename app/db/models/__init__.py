@@ -1,6 +1,8 @@
+from app.db.models.company import Company
 from app.db.models.item import Item
 from app.db.models.page import Page
 from app.db.models.run import CrawlRun
+from app.db.models.run_company import RunCompany
 from app.db.models.run_log import RunLog
 from app.db.models.search_setting import SearchSetting
 from app.db.models.source import Source
@@ -13,6 +15,8 @@ __all__ = [
     "SourceSession",
     "SearchSetting",
     "CrawlRun",
+    "RunCompany",
+    "Company",
     "Page",
     "Item",
     "RunLog",

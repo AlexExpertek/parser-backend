@@ -37,6 +37,12 @@ async def create_run(
             trigger="manual",
             source_keys=payload.source_keys if payload else None,
             search_config=payload.search_config if payload else None,
+            kind=payload.kind if payload else "crawl",
+            company_search=(
+                payload.company_search.model_dump()
+                if payload and payload.company_search
+                else None
+            ),
         )
     except EnqueueError as exc:
         raise HTTPException(

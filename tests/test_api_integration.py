@@ -9,9 +9,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_arq_pool, get_redis
 from app.core.config import Settings, get_settings
-from app.db.models import CrawlRun, Page
+from app.db.models import Company, CrawlRun, Page
 from app.db.session import get_session
 from app.main import create_app
+from app.services.checko import CheckoClient
 
 pytestmark = pytest.mark.integration
 
@@ -97,7 +98,7 @@ async def auth_headers(env: ApiEnv) -> dict[str, str]:
 
 async def test_login_and_protected_endpoints(api_env: ApiEnv) -> None:
     env = api_env
-    for path in ("/sources", "/runs", "/search-settings", "/auth/me"):
+    for path in ("/sources", "/runs", "/search-settings", "/auth/me", "/companies"):
         response = await env.client.get(f"{API}{path}")
         assert response.status_code == 401, path
 
@@ -334,3 +335,189 @@ async def test_runs_create_list_get_and_cancel(api_env: ApiEnv) -> None:
     assert (
         await env.client.post(f"{API}/runs/999999/cancel", headers=headers)
     ).status_code == 404
+
+
+async def test_company_search_run_is_enqueued(api_env: ApiEnv) -> None:
+    env = api_env
+    headers = await auth_headers(env)
+
+    created = await env.client.post(
+        f"{API}/runs",
+        headers=headers,
+        json={
+            "kind": "company_search",
+            "company_search": {
+                "providers": ["checko"],
+                "okved_codes": ["23.20", "23.20.10"],
+                "region": "77",
+            },
+        },
+    )
+    assert created.status_code == 201, created.text
+    run = created.json()
+    assert run["kind"] == "company_search"
+    assert run["params"] == {
+        "providers": ["checko"],
+        "okved_codes": ["23.20", "23.20.10"],
+        "region": "77",
+        "active_only": True,
+    }
+
+    assert len(env.arq_pool.jobs) == 1
+    function, args, kwargs = env.arq_pool.jobs[0]
+    assert function == "run_company_search_job"
+    assert args == (run["id"],)
+    assert kwargs["_job_id"] == f"run-{run['id']}"
+
+    listed = await env.client.get(f"{API}/runs", headers=headers)
+    assert listed.status_code == 200
+    assert listed.json()["items"][0]["kind"] == "company_search"
+
+    missing_params = await env.client.post(
+        f"{API}/runs", headers=headers, json={"kind": "company_search"}
+    )
+    assert missing_params.status_code == 422
+    empty_okved = await env.client.post(
+        f"{API}/runs",
+        headers=headers,
+        json={"kind": "company_search", "company_search": {"okved_codes": []}},
+    )
+    assert empty_okved.status_code == 422
+
+
+async def test_companies_list_details_and_source_creation(api_env: ApiEnv) -> None:
+    env = api_env
+    headers = await auth_headers(env)
+
+    async with env.db.session_factory() as session:
+        with_site = Company(
+            inn="7700000001",
+            name="Огнеупорный завод",
+            okved_main="23.20",
+            okved_codes=["23.20", "23.20.10"],
+            website="https://refractory.example/",
+            website_domain="refractory.example",
+            origins=[{"provider": "checko", "external_id": "7700000001"}],
+            emails=[],
+            phones=[],
+        )
+        without_site = Company(
+            inn="7700000002",
+            name="Завод без сайта",
+            okved_main="23.20",
+            okved_codes=["23.20"],
+            origins=[{"provider": "checko", "external_id": "7700000002"}],
+            emails=[],
+            phones=[],
+        )
+        session.add_all([with_site, without_site])
+        await session.commit()
+        with_site_id = with_site.id
+        without_site_id = without_site.id
+
+    listed = await env.client.get(f"{API}/companies", headers=headers)
+    assert listed.status_code == 200
+    assert listed.json()["total"] == 2
+
+    with_site_only = await env.client.get(
+        f"{API}/companies", headers=headers, params={"has_website": "true"}
+    )
+    assert with_site_only.status_code == 200
+    assert with_site_only.json()["total"] == 1
+    assert with_site_only.json()["items"][0]["inn"] == "7700000001"
+
+    searched = await env.client.get(
+        f"{API}/companies", headers=headers, params={"q": "огнеупорный"}
+    )
+    assert searched.status_code == 200
+    assert searched.json()["total"] == 1
+
+    detail = await env.client.get(f"{API}/companies/{with_site_id}", headers=headers)
+    assert detail.status_code == 200
+    assert detail.json()["okved_codes"] == ["23.20", "23.20.10"]
+
+    source = await env.client.post(
+        f"{API}/companies/{with_site_id}/source", headers=headers
+    )
+    assert source.status_code == 201, source.text
+    source_body = source.json()
+    assert source_body["key"] == "co-7700000001"
+    assert source_body["base_url"] == "https://refractory.example/"
+    assert source_body["start_urls"] == ["https://refractory.example/"]
+    assert source_body["enabled"] is True
+
+    detail_after = await env.client.get(f"{API}/companies/{with_site_id}", headers=headers)
+    assert detail_after.json()["source_id"] == source_body["id"]
+
+    again = await env.client.post(
+        f"{API}/companies/{with_site_id}/source", headers=headers
+    )
+    assert again.status_code == 201
+    assert again.json()["id"] == source_body["id"]
+
+    missing_site = await env.client.post(
+        f"{API}/companies/{without_site_id}/source", headers=headers
+    )
+    assert missing_site.status_code == 400
+    assert "не указан сайт" in missing_site.json()["detail"].lower()
+
+
+async def test_company_enrichment_from_checko(
+    api_env: ApiEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env = api_env
+    headers = await auth_headers(env)
+
+    async with env.db.session_factory() as session:
+        company = Company(
+            inn="7700000003",
+            name="ООО Контакты",
+            origins=[
+                {
+                    "provider": "checko",
+                    "external_id": "7700000003",
+                    "url": "https://checko.ru/company/7700000003",
+                }
+            ],
+            emails=[],
+            phones=[],
+        )
+        session.add(company)
+        await session.commit()
+        company_id = company.id
+
+    async def fake_get_company(
+        self: CheckoClient, *, inn: str | None = None, ogrn: str | None = None
+    ) -> dict[str, Any]:
+        return {
+            "ИНН": inn,
+            "ОГРН": "1027700000003",
+            "НаимСокр": "ООО Контакты",
+            "НаимПолн": "Общество с ограниченной ответственностью «Контакты»",
+            "Статус": {"Код": "001", "Наим": "Действующее"},
+            "ОКВЭД": {"Код": "23.20"},
+            "ОКВЭДДоп": [{"Код": "23.20.10"}],
+            "Регион": {"Код": "77", "Наим": "Москва"},
+            "ЮрАдрес": {"НасПункт": "Москва", "АдресРФ": "г. Москва, ул. Тестовая, 1"},
+            "Контакты": {
+                "Тел": ["+7 (495) 123-45-67"],
+                "Емэйл": ["info@refractory.example"],
+                "ВебСайт": "refractory.example",
+            },
+        }
+
+    monkeypatch.setattr(CheckoClient, "get_company", fake_get_company)
+
+    enriched = await env.client.post(
+        f"{API}/companies/{company_id}/enrich", headers=headers
+    )
+    assert enriched.status_code == 200, enriched.text
+    body = enriched.json()
+    assert body["full_name"] == "Общество с ограниченной ответственностью «Контакты»"
+    assert body["website"] == "https://refractory.example"
+    assert body["website_domain"] == "refractory.example"
+    assert body["emails"] == ["info@refractory.example"]
+    assert body["phones"] == ["+7 (495) 123-45-67"]
+    assert body["region"] == "Москва"
+    assert body["okved_codes"] == ["23.20", "23.20.10"]
+    assert len(body["origins"]) == 1

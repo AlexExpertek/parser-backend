@@ -87,6 +87,7 @@ uv run playwright install chromium
 - `.env` (пример — `.env.example`): подключения к PostgreSQL/Redis, JWT, ключ шифрования сессий, администратор, лимиты парсера.
 - `config/sources.yaml`: **стартовый** список источников (URL, режим `http`/`browser`/`auto`, лимиты, `robots.txt`, regex-фильтры, CSS-селекторы, опциональная `auth`). Загружается в PostgreSQL только при первом запуске на пустой таблице `sources`; дальше источники создаются, редактируются и удаляются через API/UI (`/api/v1/sources`).
 - `config/keywords.yaml`: приоритетные слова/фразы (`priority_phrases`), материал/продукция для связки, boost-термины (марки, покрытия, ГОСТ, отрасли).
+- `.env`: `CHECKO_API_KEY` — ключ Checko API (бесплатный тариф «Лайт» до 100 запросов/сутки); `CHECKO_BASE_URL`, `CHECKO_DAILY_LIMIT`. Ключ используется для задачи «Поиск компаний» и загрузки контактов компании.
 
 Сессии источников (`cookies` + `storage_state`) хранятся зашифрованными в таблице `source_sessions`; учётные данные сайтов задаются не в YAML, а через переменные окружения, имена которых указаны в `auth.username_env` / `auth.password_env`.
 
@@ -97,15 +98,19 @@ uv run playwright install chromium
 | Метод | Путь | Назначение |
 |---|---|---|
 | POST | `/api/v1/auth/login` | Вход, выдача JWT |
-| POST | `/api/v1/runs` | Запуск парсера |
-| GET | `/api/v1/runs` | История запусков |
-| GET | `/api/v1/runs/{id}` | Статус и статистика запуска |
-| POST | `/api/v1/runs/{id}/cancel` | Отмена запуска |
-| GET | `/api/v1/runs/{id}/logs` | Логи запуска |
+| POST | `/api/v1/runs` | Запуск задачи: обход источников (`kind=crawl`) или поиск компаний (`kind=company_search`, `company_search.okved_codes`) |
+| GET | `/api/v1/runs` | История задач |
+| GET | `/api/v1/runs/{id}` | Статус и статистика задачи |
+| POST | `/api/v1/runs/{id}/cancel` | Отмена задачи |
+| GET | `/api/v1/runs/{id}/logs` | Логи задачи |
 | GET | `/api/v1/items` | Товары с фильтрами и поиском |
 | GET | `/api/v1/runs/{id}/export?format=csv\|xlsx` | Экспорт результатов |
 | GET/POST | `/api/v1/sources` | Список / создание источника |
 | GET/PUT/DELETE | `/api/v1/sources/{id}` | Просмотр / изменение / удаление источника |
+| GET | `/api/v1/companies` | Список найденных компаний (`run_id`, `q`, `has_website`, `region`) |
+| GET | `/api/v1/companies/{id}` | Карточка компании |
+| POST | `/api/v1/companies/{id}/enrich` | Загрузить сайт и контакты компании из Checko (1 запрос к API) |
+| POST | `/api/v1/companies/{id}/source` | Создать источник парсера из сайта компании |
 
 WebSocket: `ws://127.0.0.1:8000/ws/runs/{run_id}?token=<jwt>` — snapshot при подключении, затем события `status`, `stage`, `progress`, `log`, `result`, `error`; команда отмены: `{"action": "cancel"}`.
 

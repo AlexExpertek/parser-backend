@@ -28,6 +28,10 @@ class Settings(BaseSettings):
     data_dir: Path = Path("data")
     raw_cache_enabled: bool = True
 
+    checko_api_key: str | None = None
+    checko_base_url: str = "https://api.checko.ru/v2"
+    checko_daily_limit: int = 100
+
     max_concurrent_fetches: int = 5
     playwright_concurrency: int = 1
     request_timeout_seconds: float = 20.0

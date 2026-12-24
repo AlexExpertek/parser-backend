@@ -42,6 +42,9 @@ asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
 pythonpath = ["."]
+markers = [
+    "integration: tests using an isolated PostgreSQL schema and local HTTP fixtures",
+]
 
 [tool.ruff]
 line-length = 100

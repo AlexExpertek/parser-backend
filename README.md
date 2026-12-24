@@ -51,7 +51,7 @@ app/
   tasks/          # ARQ worker
 alembic/          # миграции
 config/           # sources.yaml, keywords.yaml
-tests/            # unit-тесты
+tests/            # unit- и интеграционные тесты
 ```
 
 ## Быстрый старт

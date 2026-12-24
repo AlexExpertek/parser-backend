@@ -36,6 +36,7 @@ async def create_run(
         return await service.create_run(
             trigger="manual",
             source_keys=payload.source_keys if payload else None,
+            search_config=payload.search_config if payload else None,
         )
     except EnqueueError as exc:
         raise HTTPException(

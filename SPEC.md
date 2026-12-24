@@ -132,9 +132,15 @@ RAG, Битрикс24, рассылка и планировщик в текущ�
 
 ### 4.5. Фильтрация и скоринг по словам/фразам
 
-Матчер `KeywordMatcher` читает `config/keywords.yaml` и применяет правила к полям
-`name`, `description`, `characteristics` (характеристики склеиваются в текст key + value).
-Лемматизация — pymorphy3 (кэш), фразы сравниваются по последовательности лемм.
+Источник конфигурации: при создании запуска в `crawl_runs.params["search_config"]` сохраняется
+снимок словаря — глобальная активная версия из `search_settings` (PostgreSQL) либо per-run override
+из тела `POST /runs`. Воркер использует этот снимок; при его отсутствии/ошибке — активную версию
+из БД, затем `config/keywords.yaml`.
+
+Матчер `KeywordMatcher` применяет правила к полям `name`, `description`, `characteristics`
+(характеристики склеиваются в текст key + value). Лемматизация — pymorphy3 (кэш), фразы
+сравниваются по последовательности лемм; коды с цифрами (АД31, ГОСТ) в boost-терминах
+сравниваются по сырым токенам (чтобы АД31Е не схлопывался в АД31).
 
 Порядок правил:
 
@@ -282,6 +288,13 @@ Application: AuthService, RunService, PipelineService, EventBus, ExportService
 ### `source_sessions`
 `id`, `source_id` FK CASCADE unique, `payload_encrypted` (зашифрованный JSON: `storage_state`, `http_cookies`), `status`, `expires_at`, `created_at`, `updated_at`.
 
+### `search_settings`
+`id`, `version` (unique), `config` JSONB (полный `KeywordConfig`: `priority_phrases`, `material_terms`, `product_terms`, `material_product_weight`, `boost_terms`, `boost_weight`, legacy `terms`/`stop_words`), `comment`, `created_by` (username), `created_at`, `is_active`.
+
+Хранит все версии глобального словаря поиска; активна ровно одна версия (partial unique index
+`uq_search_settings_active` по `is_active`). При первом старте создаётся версия 1 из
+`config/keywords.yaml` (`created_by=system`).
+
 Сырой HTML хранится в файлах `data/raw/`, не в БД. Экспорт — файлы на лету.
 
 ---
@@ -296,7 +309,7 @@ Application: AuthService, RunService, PipelineService, EventBus, ExportService
 | GET | `/health/ready` | Проверка `SELECT 1` в PostgreSQL и `PING` Redis; 200 или 503 |
 | POST | `/auth/login` | `{username, password}` → `{access_token, token_type}`; 401 при ошибке |
 | GET | `/auth/me` | `{id, username}` |
-| POST | `/runs` | Создать запуск; тело `{"source_keys": [...]}` или пустое; 201 `RunResponse`; 503 если очередь недоступна |
+| POST | `/runs` | Создать запуск; тело `{"source_keys": [...], "search_config": {...}}` (оба опциональны); 201 `RunResponse`; 503 если очередь недоступна |
 | GET | `/runs?limit&offset` | `{items: RunResponse[], total, limit, offset}` |
 | GET | `/runs/{id}` | `RunResponse` или 404 |
 | POST | `/runs/{id}/cancel` | Выставляет `cancel_requested`, Redis-ключ отмены; возвращает запуск |
@@ -306,6 +319,11 @@ Application: AuthService, RunService, PipelineService, EventBus, ExportService
 | GET | `/sources` | Список источников |
 | GET | `/runs/{id}/export?format=csv\|xlsx` | Файл с `Content-Disposition: attachment`; 404 если запуска нет |
 | GET | `/items/export?run_id&source_id&q&format=csv\|xlsx` | Файл экспорта товаров по фильтрам (`items.csv`/`items.xlsx`) |
+| GET | `/search-settings` | Активная версия глобального словаря + метаданные |
+| PUT | `/search-settings` | `{config, comment?}` → валидация и новая активная версия словаря |
+| GET | `/search-settings/history?limit&offset` | `{items: SearchSettingsResponse[], total}` — все версии (limit 1–200) |
+| POST | `/search-settings/{version}/restore` | Создать новую версию на основе указанной; 404 если версии нет |
+| POST | `/search-settings/preview` | `{name, description, characteristics, config?}` → `{keywords, score, matched}` без сохранения (config — для проверки несохранённых настроек) |
 
 Ограничения пагинации: `limit` для `/runs` 1–100, для items 1–500, offset ≥ 0, логи 1–1000.
 
@@ -410,6 +428,9 @@ Swagger UI: `/docs`, ReDoc: `/redoc`, OpenAPI: `/openapi.json`.
 
 ### `config/keywords.yaml`
 
+Стартовый seed для `search_settings` версии 1 (дальше активный словарь редактируется через API/UI
+и хранится в PostgreSQL; YAML — fallback, если снимок/активная версия недоступны).
+
 Взвешенный поиск по алюминиевой тематике (СТД):
 
 - `priority_phrases`: список `{term, weight}` — приоритетные фразы.
@@ -430,7 +451,8 @@ Swagger UI: `/docs`, ReDoc: `/redoc`, OpenAPI: `/openapi.json`.
   ГОСТы/стандарты, отрасли/применение (нефтехимия, теплообменники, вентиляция, фасады...).
 - `terms`/`stop_words` — legacy-поля для плоского OR-поиска; в рабочем конфиге пусты.
 
-Файл перечитывается перед каждым запуском парсера; правка словаря не требует перезапуска API/воркера.
+Файл — стартовый seed; правка словаря выполняется через раздел «Настройки поиска» (БД, версии)
+или `PUT /api/v1/search-settings`; изменения применяются к следующим запускам без перезапуска API/воркера.
 
 ---
 
@@ -501,6 +523,9 @@ uv run playwright install chromium   # один раз, при необходи�
 - **Поиск переориентирован на алюминиевую продукцию СТД:** взвешенные `priority_phrases` (в т.ч. «алюминиевая лента АД31»), связка `material_terms` + `product_terms`, boost-термины (марки/покрытия/ГОСТ/отрасли); старые `terms`/`stop_words` сохранены как legacy.
 - **Экспорт товаров по фильтрам:** добавлен `GET /items/export` (run_id, source_id, q, csv/xlsx) для страницы «Товары» фронтенда.
 - **Скоринг — взвешенные баллы, не процент:** фронтенд отображает `score` как баллы (`Скоринг, б.`).
+- **Настройки поиска (глобальные + per-run):** добавлена таблица `search_settings` (версии, активная версия, автор, комментарий), API `GET/PUT /search-settings`, `/history`, `/{version}/restore`, `/preview`; `POST /runs` принимает `search_config` (снимок для конкретного запуска), глобальный снимок также сохраняется в `crawl_runs.params["search_config"]`; воркер использует снимок.
+- **Только админ:** все `/search-settings` защищены JWT (`get_current_user`), ролей пока нет.
+- **История версий:** да, лёгкая (снимки конфига с версией/автором/комментарием и восстановлением), без сложного diff.
 - **Ветка:** `dev`; коммиты только локально, push — только по отдельной команде.
 - **PostgreSQL сразу**, не SQLite: PostgreSQL 18 в Docker, но из-за задержки с WSL2 тестировали на временном локальном кластере PostgreSQL 18 на порту 5433.
 - **Redis + ARQ сразу:** обосновано необходимостью сохранять запуски при перезапуске API и масштабировать воркеры; Redis не хранит постоянные данные.
@@ -520,6 +545,7 @@ uv run playwright install chromium   # один раз, при необходи�
 - Локально запущены PostgreSQL 18 (:5433), Redis (:6379), uvicorn API (:8000) и ARQ worker; health/ready — ok.
 - Реальный запуск парсера через UI (задача #6, 4 источника): 114 страниц, 7 товаров, 0 ошибок; live-логи/прогресс по WebSocket проверены, экспорт CSV/XLSX работает.
 - Поиск переключён на алюминиевую тематику СТД (см. 4.5 и `config/keywords.yaml`); приоритетные фразы — «алюминиевая лента», «алюминиевая лента АД31» и др.
+- Миграция `0003_search_settings` применена; активная версия словаря v1 (seed из YAML). В UI проверены предпросмотр (совпадение/скор), сохранение версии, история и восстановление; запуск с per-run `search_config` (задача #8, chemport) завершился `completed` (25 страниц, 0 ошибок).
 - `ruff`, `mypy`, `pytest` проходят (32 теста).
 
 ---

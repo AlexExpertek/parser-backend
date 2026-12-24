@@ -14,7 +14,7 @@ from app.core.config import Settings
 from app.core.exceptions import FetchError, SourceAuthError
 from app.db.enums import FetchMode, LogLevel, RunStatus
 from app.db.models import Item, Page
-from app.parser.config import SourceConfig, load_keywords, load_sources
+from app.parser.config import KeywordConfig, SourceConfig, load_keywords, load_sources
 from app.parser.dedupe.dedupe import DedupeTracker
 from app.parser.discovery.links import LinkFilter, extract_links
 from app.parser.extract.generic import extract_items
@@ -41,6 +41,7 @@ from app.repositories.pages import PageRepository
 from app.repositories.runs import RunRepository
 from app.repositories.sources import SourceRepository
 from app.services.event_bus import EventBus, cancel_key
+from app.services.search_settings_service import SearchSettingsService
 from app.services.session_service import SessionService
 
 logger = logging.getLogger(__name__)
@@ -169,13 +170,27 @@ class PipelineService:
                 and (not requested_keys or config.key in requested_keys)
             ]
             source_ids = {key: source.id for key, source in sources_map.items()}
+            params = run.params if isinstance(run.params, dict) else {}
+            raw_search_config = params.get("search_config")
+            search_config_payload: dict[str, Any] | None = (
+                raw_search_config if isinstance(raw_search_config, dict) else None
+            )
+            if search_config_payload is None:
+                active_setting = await SearchSettingsService(session, self.settings).ensure_active()
+                search_config_payload = active_setting.config
 
         if not selected_configs:
             await self._log(LogLevel.WARNING, "Нет включённых источников для обхода")
             await self._finish(RunStatus.COMPLETED)
             return
 
-        keyword_config = load_keywords(self.settings.keywords_config_path)
+        try:
+            keyword_config = KeywordConfig.model_validate(search_config_payload)
+        except Exception:
+            logger.exception(
+                "Run %s: invalid search_config snapshot, falling back to keywords.yaml", self.run_id
+            )
+            keyword_config = load_keywords(self.settings.keywords_config_path)
         matcher = KeywordMatcher.from_config(keyword_config)
 
         cancelled = False

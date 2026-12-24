@@ -6,10 +6,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.config import Settings
 from app.db.enums import RunStatus
 from app.db.models import CrawlRun
-from app.parser.config import load_sources
+from app.parser.config import KeywordConfig, load_sources
 from app.repositories.runs import RunRepository
 from app.repositories.sources import SourceRepository
 from app.services.event_bus import cancel_key
+from app.services.search_settings_service import SearchSettingsService
 
 
 class EnqueueError(RuntimeError):
@@ -41,12 +42,22 @@ class RunService:
         *,
         trigger: str = "manual",
         source_keys: list[str] | None = None,
+        search_config: KeywordConfig | None = None,
     ) -> CrawlRun:
         if self.arq_pool is None:
             raise EnqueueError("Task queue is not configured")
         params: dict[str, Any] = {}
         if source_keys:
             params["source_keys"] = source_keys
+        search_service = SearchSettingsService(self.session, self.settings)
+        if search_config is not None:
+            params["search_config"] = search_config.model_dump(mode="json")
+            params["search_source"] = "override"
+        else:
+            active_setting = await search_service.ensure_active()
+            params["search_config"] = active_setting.config
+            params["search_settings_version"] = active_setting.version
+            params["search_source"] = "global"
         run = await self.runs.create(trigger=trigger, params=params)
         try:
             await self.arq_pool.enqueue_job(

@@ -3,9 +3,12 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from app.parser.config import KeywordConfig
+
 
 class RunCreateRequest(BaseModel):
     source_keys: list[str] | None = None
+    search_config: KeywordConfig | None = None
 
 
 class RunResponse(BaseModel):

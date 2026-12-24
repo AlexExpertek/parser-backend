@@ -52,8 +52,6 @@ priority_phrases:
     weight: 7.0
   - term: "плита из алюминия"
     weight: 7.0
-  - term: "алюминиевый рулон"
-    weight: 7.0
   - term: "алюминиевая фольга"
     weight: 7.0
   - term: "фольга алюминиевая"

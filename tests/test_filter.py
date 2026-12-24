@@ -104,5 +104,6 @@ def test_repo_keywords_config_loads_and_matches() -> None:
     assert "алюминиевая лента АД31" in result.keywords
     assert "алюминиевая лента" in result.keywords
     assert "АД31" in result.keywords
+    assert "АД31Е" not in result.keywords
     assert "ГОСТ 13726-2023" in result.keywords
     assert result.score >= 20

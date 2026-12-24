@@ -2,7 +2,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from app.core.exceptions import ConfigurationError
 
@@ -49,8 +49,8 @@ class SourceConfig(BaseModel):
 class WeightedTerm(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
-    term: str
-    weight: float = 5.0
+    term: str = Field(min_length=1, max_length=300)
+    weight: float = Field(default=5.0, gt=0, le=1000)
 
 
 class KeywordConfig(BaseModel):
@@ -61,9 +61,24 @@ class KeywordConfig(BaseModel):
     priority_phrases: list[WeightedTerm] = Field(default_factory=list)
     material_terms: list[str] = Field(default_factory=list)
     product_terms: list[str] = Field(default_factory=list)
-    material_product_weight: float = 4.0
+    material_product_weight: float = Field(default=4.0, ge=0, le=1000)
     boost_terms: list[str] = Field(default_factory=list)
-    boost_weight: float = 1.0
+    boost_weight: float = Field(default=1.0, ge=0, le=1000)
+
+    @model_validator(mode="after")
+    def _validate_search_rules(self) -> "KeywordConfig":
+        has_phrases = bool([item for item in self.priority_phrases if item.term.strip()])
+        has_combo = bool(
+            [term for term in self.material_terms if term.strip()]
+            and [term for term in self.product_terms if term.strip()]
+        )
+        has_terms = bool([term for term in self.terms if term.strip()])
+        if not (has_phrases or has_combo or has_terms):
+            raise ValueError(
+                "Search config must define priority_phrases, "
+                "material+product terms, or legacy terms"
+            )
+        return self
 
 
 def _resolve_path(path: Path) -> Path:

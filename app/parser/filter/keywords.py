@@ -30,10 +30,13 @@ def _lemmatize(text: str) -> set[str]:
     return {_lemma(token) for token in _tokens(text)}
 
 
+def _raw_phrase_tokens(text: str) -> list[str]:
+    return [token.lower() for token in _PHRASE_TOKEN_RE.findall(text)]
+
+
 def _phrase_lemmas(text: str) -> list[str]:
     """Ordered lemmas for phrase matching; keeps numbers/codes/gost tokens intact."""
-    tokens = [token.lower() for token in _PHRASE_TOKEN_RE.findall(text)]
-    return [_lemma(token) for token in tokens]
+    return [_lemma(token) for token in _raw_phrase_tokens(text)]
 
 
 def _match_sequence(haystack: list[str], needle: list[str]) -> bool:
@@ -84,7 +87,17 @@ class KeywordMatcher:
 
         # Boosts (alloys, coatings, standards, industries) only increase score
         # and never qualify an item on their own.
-        self._boost_terms = self._prepare_terms(config.boost_terms)
+        # Codes with digits (АД31, АМг2, ГОСТ 13726-2023) match raw lowercase tokens
+        # so pymorphy does not collapse АД31Е into АД31.
+        self._boost_terms: list[tuple[str, list[str], bool]] = []
+        for raw in config.boost_terms:
+            term = raw.strip()
+            if not term:
+                continue
+            is_code = any(char.isdigit() for char in term)
+            sequence = _raw_phrase_tokens(term) if is_code else _phrase_lemmas(term)
+            if sequence:
+                self._boost_terms.append((term, sequence, is_code))
         self._boost_weight = float(config.boost_weight)
 
     @staticmethod
@@ -168,10 +181,18 @@ class KeywordMatcher:
         characteristics: dict[str, Any] | None = None,
     ) -> KeywordMatch:
         # Ordered lemma sequences per field with field weights.
+        name_text = name or ""
+        description_text = description or ""
+        characteristics_text = _characteristics_text(characteristics or {})
         fields: list[tuple[list[str], float]] = [
-            (_phrase_lemmas(name or ""), _NAME_WEIGHT),
-            (_phrase_lemmas(description or ""), _TEXT_WEIGHT),
-            (_phrase_lemmas(_characteristics_text(characteristics or {})), _TEXT_WEIGHT),
+            (_phrase_lemmas(name_text), _NAME_WEIGHT),
+            (_phrase_lemmas(description_text), _TEXT_WEIGHT),
+            (_phrase_lemmas(characteristics_text), _TEXT_WEIGHT),
+        ]
+        raw_fields = [
+            _raw_phrase_tokens(name_text),
+            _raw_phrase_tokens(description_text),
+            _raw_phrase_tokens(characteristics_text),
         ]
         name_lemmas = fields[0][0]
 
@@ -236,8 +257,18 @@ class KeywordMatcher:
         # 4. Boosts only add weight to an already matched item.
         if base_matched:
             boost_hits: list[str] = []
-            for term, sequence in self._boost_terms:
-                if any(self._boost_matches(field_lemmas, sequence) for field_lemmas, _ in fields):
+            for term, sequence, is_code in self._boost_terms:
+                if is_code:
+                    matched = any(
+                        self._boost_matches(field_tokens, sequence)
+                        for field_tokens in raw_fields
+                    )
+                else:
+                    matched = any(
+                        self._boost_matches(field_lemmas, sequence)
+                        for field_lemmas, _ in fields
+                    )
+                if matched:
                     boost_hits.append(term)
                     add_keyword(term)
             score += self._boost_weight * len(boost_hits)

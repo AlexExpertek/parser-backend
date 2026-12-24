@@ -14,7 +14,7 @@ from app.core.config import Settings
 from app.core.exceptions import FetchError, SourceAuthError
 from app.db.enums import FetchMode, LogLevel, RunStatus
 from app.db.models import Item, Page
-from app.parser.config import KeywordConfig, SourceConfig, load_keywords, load_sources
+from app.parser.config import KeywordConfig, SourceConfig, load_keywords
 from app.parser.dedupe.dedupe import DedupeTracker
 from app.parser.discovery.links import LinkFilter, extract_links
 from app.parser.extract.generic import extract_items
@@ -39,7 +39,7 @@ from app.repositories.items import ItemRepository
 from app.repositories.logs import LogRepository
 from app.repositories.pages import PageRepository
 from app.repositories.runs import RunRepository
-from app.repositories.sources import SourceRepository
+from app.repositories.sources import SourceRepository, source_to_config
 from app.services.event_bus import EventBus, cancel_key
 from app.services.search_settings_service import SearchSettingsService
 from app.services.session_service import SessionService
@@ -158,18 +158,23 @@ class PipelineService:
             )
             await self._log(LogLevel.INFO, "Запуск парсера начат")
 
-            configs = load_sources(self.settings.sources_config_path)
-            sources_map = await SourceRepository(session).sync_configs(configs)
-            requested_keys = run.params.get("source_keys") if run.params else None
-            selected_configs = [
-                config
-                for config in configs
-                if config.enabled
-                and sources_map.get(config.key) is not None
-                and sources_map[config.key].enabled
-                and (not requested_keys or config.key in requested_keys)
-            ]
-            source_ids = {key: source.id for key, source in sources_map.items()}
+            source_rows = await SourceRepository(session).list_all()
+            requested_keys_raw = run.params.get("source_keys") if run.params else None
+            requested_keys = (
+                set(requested_keys_raw)
+                if isinstance(requested_keys_raw, list) and requested_keys_raw
+                else None
+            )
+            selected_configs: list[tuple[SourceConfig, int]] = []
+            for source in source_rows:
+                if not source.enabled:
+                    continue
+                if requested_keys and source.key not in requested_keys:
+                    continue
+                config = source_to_config(source)
+                if not config.enabled:
+                    continue
+                selected_configs.append((config, source.id))
             params = run.params if isinstance(run.params, dict) else {}
             raw_search_config = params.get("search_config")
             search_config_payload: dict[str, Any] | None = (
@@ -194,7 +199,7 @@ class PipelineService:
         matcher = KeywordMatcher.from_config(keyword_config)
 
         cancelled = False
-        for config in selected_configs:
+        for config, source_id in selected_configs:
             if await self._is_cancelled():
                 cancelled = True
                 break
@@ -205,7 +210,7 @@ class PipelineService:
             )
             await self._log(LogLevel.INFO, f"Источник: {config.name} ({config.base_url})")
             try:
-                await self._process_source(config, source_ids[config.key], matcher)
+                await self._process_source(config, source_id, matcher)
             except Exception as exc:
                 logger.exception("Source %s failed", config.key)
                 await self._log(

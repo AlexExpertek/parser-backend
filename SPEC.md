@@ -35,8 +35,9 @@ RAG, Битрикс24, рассылка и планировщик в текущ�
   а также boost-термины (марки, покрытия, ГОСТ, отрасли). Словоформы — лемматизация pymorphy3,
   фразы — по последовательности лемм.
 - Регион: **Россия**, русский язык.
-- Источники: стартовый список из 4 российских сайтов: СИБУР, Neftegaz.RU, ChemPort.Ru, Метапром.
-  Список расширяемый через YAML (для алюминиевой тематики источники уточняются отдельно).
+- Источники: стартовый список в `config/sources.yaml` (Метапром, КУМЗ, РУСАЛ, Металлсервис,
+  РЕАЛИТ, Алюмет) загружается в БД при первом запуске; дальше источники управляются через
+  REST API и UI (создание, редактирование, включение/отключение, удаление с защитой истории).
 - Поля товара: наименование, артикул, e-mail, телефон, описание, характеристики, URL страницы,
   источник, ключевые слова, скоринг (взвешенные баллы).
 - Несколько e-mail/телефонов на странице: сохраняются все уникальные (в `emails`/`phones`), первые значения — также в `email`/`phone`.
@@ -248,7 +249,7 @@ Application: AuthService, RunService, PipelineService, EventBus, ExportService
 
 1. API создаёт `crawl_runs` и кладёт `run_parser_job` в Redis (ARQ).
 2. Worker (`arq app.tasks.worker.WorkerSettings`) поднимает задачу, создаёт `PipelineService` с отдельным Redis-клиентом.
-3. Pipeline загружает запуск, переводит в `running`, синхронизирует источники из YAML с таблицей `sources`, загружает ключевые слова.
+3. Pipeline загружает запуск, переводит в `running`, читает включённые источники из таблицы `sources` (включая фильтр `source_keys`), загружает ключевые слова.
 4. Для каждого источника: BFS-очередь URL → батч fetch/extract → запись страниц/товаров/статистики → discovery новых ссылок → события в Redis.
 5. Завершение: `completed`/`cancelled`/`failed`, событие `result`.
 6. FastAPI через Pub/Sub получает события и отправляет их WebSocket-клиентам; `snapshot` собирается из PostgreSQL.
@@ -271,7 +272,7 @@ Application: AuthService, RunService, PipelineService, EventBus, ExportService
 ### `sources`
 `id`, `key` (unique), `name`, `base_url`, `start_urls` JSONB, `mode`, `max_pages`, `max_depth`, `delay_seconds`, `obey_robots`, `include_patterns` JSONB, `exclude_patterns` JSONB, `product_link_patterns` JSONB, `selectors` JSONB, `enabled`, `created_at`, `updated_at`.
 
-Синхронизируется из YAML при старте API и в начале каждого запуска (upsert по `key`).
+Стартовые данные загружаются из `config/sources.yaml` только если таблица пуста (первый запуск). Дальше источник хранится в БД и управляется через API `GET/POST/PUT/DELETE /sources` (CRUD в UI); `pipeline_service` и `sync_configs` больше не перезаписывают правки из YAML.
 
 ### `crawl_runs`
 `id`, `status`, `trigger` (`manual`), `cancel_requested`, `pages_processed`, `items_found`, `errors_count`, `error_message`, `params` JSONB, `created_at`, `started_at`, `finished_at`.
@@ -317,6 +318,10 @@ Application: AuthService, RunService, PipelineService, EventBus, ExportService
 | GET | `/items?run_id&source_id&q&limit&offset` | Товары; `q` ищет по name/description/article/email/url (ILIKE) |
 | GET | `/runs/{id}/items?source_id&q&limit&offset` | Товары запуска; 404 если запуска нет |
 | GET | `/sources` | Список источников |
+| POST | `/sources` | Создать источник (`SourceCreateRequest`); 201; 409 при занятом `key`; 422 при ошибках валидации |
+| GET | `/sources/{id}` | Источник по ID; 404 если нет |
+| PUT | `/sources/{id}` | Полностью обновить источник (`SourceUpdateRequest`); 404/409/422 |
+| DELETE | `/sources/{id}` | Удалить источник; 204; 404 если нет; 409 если у него уже есть страницы/товары (защита истории) |
 | GET | `/runs/{id}/export?format=csv\|xlsx` | Файл с `Content-Disposition: attachment`; 404 если запуска нет |
 | GET | `/items/export?run_id&source_id&q&format=csv\|xlsx` | Файл экспорта товаров по фильтрам (`items.csv`/`items.xlsx`) |
 | GET | `/search-settings` | Активная версия глобального словаря + метаданные |
@@ -332,6 +337,7 @@ Application: AuthService, RunService, PipelineService, EventBus, ExportService
 `ItemResponse`: `id, run_id, source_id, page_id, url, name, article, email, phone, emails, phones, description, characteristics, keywords, score, created_at`.
 
 `SourceResponse`: поля `sources` + `created_at/updated_at`.
+`SourceCreateRequest` / `SourceUpdateRequest`: `key` (латиница в нижнем регистре, цифры, `-`, `_`, до 100), `name`, `base_url` (`http/https`), `start_urls` (если пусто — `[base_url]`), `mode` (`auto`/`http`/`browser`), `max_pages` (1–100000 или null), `max_depth` (0–50 или null), `delay_seconds` (0–3600 или null), `obey_robots`, `include_patterns`, `exclude_patterns`, `product_link_patterns`, `selectors` (JSON-объект), `auth` (JSON-объект, валидируется по `SourceAuthConfig`), `enabled`.
 
 Swagger UI: `/docs`, ReDoc: `/redoc`, OpenAPI: `/openapi.json`.
 
@@ -398,14 +404,16 @@ Swagger UI: `/docs`, ReDoc: `/redoc`, OpenAPI: `/openapi.json`.
 
 ### `config/sources.yaml`
 
-Текущие источники MVP:
+Стартовые источники (загружаются в БД только при первом запуске на пустой таблице; дальше редактируются через API/UI):
 
-1. `sibur` — `https://www.sibur.ru/ru/`, `auto`, 30 страниц, глубина 2, задержка 0.7 сек, приоритет `/products/`, `/clients/`, `/industry-solutions/`, `/about/`.
-2. `neftegaz` — `https://neftegaz.ru/`, `http`, 40 страниц, глубина 2, include `/news|articles|tags/`.
-3. `chemport` — `https://chemport.ru/`, `http`, 25 страниц, глубина 2.
-4. `metaprom` — `https://metaprom.ru/`, `http`, 25 страниц, глубина 2.
+1. `metaprom` — `https://metaprom.ru/`, `http`, 25 страниц, глубина 2.
+2. `kumz` — `https://www.kumz.ru/products/`, `http`, 35 страниц, глубина 2, приоритет `/products/`, `/customers/`.
+3. `rusal` — `https://rusal.ru/clients/catalog/`, `http`, 35 страниц, глубина 2, include и приоритет `/clients/catalog/`.
+4. `mc` — `https://mc.ru/metalloprokat/cvetnoj`, `http`, 30 страниц, глубина 2, include `cvetnoj` и алюминиевые разделы `/metalloprokat/.*(alyumin|alyuminy)`.
+5. `realit` — `https://realit.ru/produktsiya/`, `http`, 30 страниц, глубина 2, приоритет `/produktsiya/`, `/materialy/`.
+6. `alumet` — `https://alumet.ru/katalog/`, `http`, 25 страниц, глубина 2, приоритет `/katalog/`.
 
-Все: `obey_robots: true`, исключения на upload/search/bitrix и файловые расширения. Параметры можно менять в YAML без изменения кода; синхронизация в БД происходит при старте API / старте задачи.
+Все: `delay_seconds: 0.7`, `obey_robots: true`, исключения на upload/search/bitrix и файловые расширения.
 
 `selectors` (все опциональны): `container`, `name`, `article`, `description`, `email`, `phone` — CSS-селекторы.
 

@@ -85,7 +85,7 @@ uv run playwright install chromium
 ## Конфигурация
 
 - `.env` (пример — `.env.example`): подключения к PostgreSQL/Redis, JWT, ключ шифрования сессий, администратор, лимиты парсера.
-- `config/sources.yaml`: источники, стартовые URL, режим `http`/`browser`/`auto`, лимиты, `robots.txt`, regex-фильтры, CSS-селекторы, опциональная настройка `auth` для сайтов с входом.
+- `config/sources.yaml`: **стартовый** список источников (URL, режим `http`/`browser`/`auto`, лимиты, `robots.txt`, regex-фильтры, CSS-селекторы, опциональная `auth`). Загружается в PostgreSQL только при первом запуске на пустой таблице `sources`; дальше источники создаются, редактируются и удаляются через API/UI (`/api/v1/sources`).
 - `config/keywords.yaml`: приоритетные слова/фразы (`priority_phrases`), материал/продукция для связки, boost-термины (марки, покрытия, ГОСТ, отрасли).
 
 Сессии источников (`cookies` + `storage_state`) хранятся зашифрованными в таблице `source_sessions`; учётные данные сайтов задаются не в YAML, а через переменные окружения, имена которых указаны в `auth.username_env` / `auth.password_env`.
@@ -104,6 +104,8 @@ uv run playwright install chromium
 | GET | `/api/v1/runs/{id}/logs` | Логи запуска |
 | GET | `/api/v1/items` | Товары с фильтрами и поиском |
 | GET | `/api/v1/runs/{id}/export?format=csv\|xlsx` | Экспорт результатов |
+| GET/POST | `/api/v1/sources` | Список / создание источника |
+| GET/PUT/DELETE | `/api/v1/sources/{id}` | Просмотр / изменение / удаление источника |
 
 WebSocket: `ws://127.0.0.1:8000/ws/runs/{run_id}?token=<jwt>` — snapshot при подключении, затем события `status`, `stage`, `progress`, `log`, `result`, `error`; команда отмены: `{"action": "cancel"}`.
 

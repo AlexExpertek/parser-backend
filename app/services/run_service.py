@@ -17,9 +17,13 @@ class EnqueueError(RuntimeError):
     pass
 
 
-async def sync_sources_from_config(session: AsyncSession, settings: Settings) -> dict[str, Any]:
+async def seed_sources_from_config(session: AsyncSession, settings: Settings) -> dict[str, Any]:
+    repo = SourceRepository(session)
+    existing = await repo.list_all()
+    if existing:
+        return {source.key: source for source in existing}
     configs = load_sources(settings.sources_config_path)
-    return await SourceRepository(session).sync_configs(configs)
+    return await repo.sync_configs(configs)
 
 
 class RunService:

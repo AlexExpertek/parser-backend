@@ -11,6 +11,12 @@ from app.db.models import Company
 from app.repositories.companies import CompanyRepository
 from app.repositories.logs import LogRepository
 from app.repositories.runs import RunRepository
+from app.services.catalog_search import (
+    create_catalog_http_client,
+    keywords_for_okved,
+    search_productcenter,
+    search_proizvoditel_rf,
+)
 from app.services.checko import (
     CheckoClient,
     merge_origin,
@@ -99,123 +105,249 @@ class CompanySearchService:
                 else None
             )
             active_only = bool(params.get("active_only", True))
+            keywords_raw = params.get("keywords")
+            extra_keywords = (
+                [str(item).strip() for item in keywords_raw if str(item).strip()]
+                if isinstance(keywords_raw, list)
+                else []
+            )
 
         if not okved_codes:
             raise ValueError("Не указаны коды ОКВЭД для поиска компаний")
 
         cancelled = False
+        successful_providers = 0
+        last_error: str | None = None
         for provider in providers:
             if await self._is_cancelled():
                 cancelled = True
                 break
-            if provider != "checko":
-                await self._safe_log(
-                    LogLevel.WARNING, f"Провайдер {provider} пока не поддерживается"
-                )
-                continue
-            await self._log(LogLevel.INFO, "Провайдер: Checko API")
-            for okved in okved_codes:
-                if await self._is_cancelled():
-                    cancelled = True
-                    break
-                await self._log(LogLevel.INFO, f"Checko: поиск по ОКВЭД {okved}")
-                records = await checko.search_by_okved(
-                    okved,
-                    region=region_value,
-                    active_only=active_only,
-                )
-                linked_new, updated = await self._save_records(
-                    records, provider, okved
-                )
-                self._pages += 1
-                self._companies += linked_new
-                await self._add_stats(pages=1, items=linked_new)
-                await self._publish_progress(provider)
+            try:
+                if provider == "checko":
+                    await self._log(LogLevel.INFO, "Провайдер: Checko API")
+                    for okved in okved_codes:
+                        if await self._is_cancelled():
+                            cancelled = True
+                            break
+                        await self._log(
+                            LogLevel.INFO, f"Checko: поиск по ОКВЭД {okved}"
+                        )
+                        raw_records = await checko.search_by_okved(
+                            okved,
+                            region=region_value,
+                            active_only=active_only,
+                        )
+                        parsed = [
+                            item
+                            for record in raw_records
+                            if (item := parse_checko_search_record(record)) is not None
+                        ]
+                        linked_new, updated = await self._save_companies(
+                            parsed, provider, matched_okved=okved
+                        )
+                        self._pages += 1
+                        self._companies += linked_new
+                        await self._add_stats(pages=1, items=linked_new)
+                        await self._publish_progress(provider)
+                        await self._log(
+                            LogLevel.INFO,
+                            f"Checko: ОКВЭД {okved} — найдено {len(raw_records)}, "
+                            f"новых компаний: {linked_new}, обновлено: {updated}",
+                        )
+                    successful_providers += 1
+                elif provider in {"productcenter", "proizvoditel_rf"}:
+                    keywords = keywords_for_okved(okved_codes, extra_keywords)
+                    if not keywords:
+                        await self._log(
+                            LogLevel.WARNING,
+                            f"Провайдер {provider}: нет ключевых слов для каталога "
+                            "(добавьте ОКВЭД 23.20 или укажите keywords)",
+                        )
+                        continue
+                    title = (
+                        "ProductCenter"
+                        if provider == "productcenter"
+                        else "Производитель.рф"
+                    )
+                    await self._log(
+                        LogLevel.INFO,
+                        f"Провайдер: {title} (ключевые слова: {', '.join(keywords)})",
+                    )
+                    async with create_catalog_http_client() as client:
+                        if provider == "productcenter":
+                            companies = await search_productcenter(client, keywords)
+                        else:
+                            companies = await search_proizvoditel_rf(client, keywords)
+                    linked_new, updated = await self._save_companies(
+                        companies, provider, matched_okved=None
+                    )
+                    self._pages += 1
+                    self._companies += linked_new
+                    await self._add_stats(pages=1, items=linked_new)
+                    await self._publish_progress(provider)
+                    await self._log(
+                        LogLevel.INFO,
+                        f"{title}: найдено {len(companies)}, "
+                        f"новых компаний: {linked_new}, обновлено: {updated}",
+                    )
+                    successful_providers += 1
+                else:
+                    await self._log(
+                        LogLevel.WARNING, f"Провайдер {provider} пока не поддерживается"
+                    )
+            except Exception as exc:
+                last_error = str(exc)
+                self._errors += 1
+                logger.exception("Provider %s failed in run %s", provider, self.run_id)
                 await self._log(
-                    LogLevel.INFO,
-                    f"Checko: ОКВЭД {okved} — найдено {len(records)}, "
-                    f"новых компаний: {linked_new}, обновлено: {updated}",
+                    LogLevel.ERROR, f"Ошибка провайдера {provider}: {exc}"
                 )
+                await self._add_stats(errors=1)
+                await self._publish_progress(provider)
             if cancelled:
                 break
 
         if cancelled or await self._is_cancelled():
             await self._log(LogLevel.INFO, "Поиск компаний отменён")
             await self._finish(RunStatus.CANCELLED)
+        elif successful_providers == 0 and last_error:
+            raise RuntimeError(last_error)
         else:
             await self._log(LogLevel.INFO, "Поиск компаний завершён")
             await self._finish(RunStatus.COMPLETED)
 
-    async def _save_records(
+    async def _save_companies(
         self,
         records: list[dict[str, Any]],
         provider: str,
-        matched_okved: str,
+        matched_okved: str | None,
     ) -> tuple[int, int]:
         linked_new = 0
         updated = 0
         async with self.session_factory() as session:
             repo = CompanyRepository(session)
-            for record in records:
-                parsed = parse_checko_search_record(record)
-                if parsed is None:
+            for parsed in records:
+                if not parsed:
                     continue
                 company: Company | None = None
-                if parsed["inn"]:
-                    company = await repo.get_by_inn(parsed["inn"])
-                if company is None and parsed["name"]:
-                    company = await repo.find_by_name(parsed["name"])
+                inn = parsed.get("inn")
+                if inn:
+                    company = await repo.get_by_inn(str(inn))
+                domain = parsed.get("website_domain")
+                if company is None and domain:
+                    company = await repo.get_by_domain(str(domain))
+                name = parsed.get("name")
+                if company is None and name:
+                    company = await repo.find_by_name(str(name))
 
-                okved_codes = list(parsed.get("okved_codes") or [])
+                okved_codes = [
+                    str(code)
+                    for code in (parsed.get("okved_codes") or [])
+                    if str(code).strip()
+                ]
                 main_okved = parsed.get("okved_main")
-                if main_okved and main_okved not in okved_codes:
-                    okved_codes.append(main_okved)
-                if matched_okved not in okved_codes:
+                if main_okved and str(main_okved) not in okved_codes:
+                    okved_codes.append(str(main_okved))
+                if matched_okved and matched_okved not in okved_codes:
                     okved_codes.append(matched_okved)
 
+                website = parsed.get("website")
+                origin = parsed.get("origin")
                 if company is None:
                     company = Company(
-                        inn=parsed["inn"],
-                        ogrn=parsed["ogrn"],
-                        name=parsed["name"],
-                        full_name=parsed["full_name"],
-                        status=parsed["status"],
-                        okved_main=parsed["okved_main"],
+                        inn=str(inn) if inn else None,
+                        ogrn=str(parsed["ogrn"]) if parsed.get("ogrn") else None,
+                        name=str(name or "Без названия")[:500],
+                        full_name=(
+                            str(parsed["full_name"])[:1000]
+                            if parsed.get("full_name")
+                            else None
+                        ),
+                        status=(
+                            str(parsed["status"])[:120]
+                            if parsed.get("status")
+                            else None
+                        ),
+                        okved_main=(
+                            str(main_okved)[:20] if main_okved else None
+                        ),
                         okved_codes=okved_codes,
-                        region_code=parsed["region_code"],
-                        address=parsed["address"],
-                        origins=[parsed["origin"]],
-                        emails=[],
-                        phones=[],
+                        region=(
+                            str(parsed["region"])[:255]
+                            if parsed.get("region")
+                            else None
+                        ),
+                        region_code=(
+                            str(parsed["region_code"])[:10]
+                            if parsed.get("region_code")
+                            else None
+                        ),
+                        city=(
+                            str(parsed["city"])[:255]
+                            if parsed.get("city")
+                            else None
+                        ),
+                        address=(
+                            str(parsed["address"])
+                            if parsed.get("address")
+                            else None
+                        ),
+                        website=str(website) if website else None,
+                        website_domain=(
+                            str(domain) if domain else None
+                        ),
+                        emails=list(parsed.get("emails") or []),
+                        phones=list(parsed.get("phones") or []),
+                        origins=[origin] if isinstance(origin, dict) else [],
                     )
                     await repo.add(company)
                 else:
                     updated += 1
-                    if parsed["name"] and not company.name:
-                        company.name = parsed["name"]
-                    if parsed["full_name"] and not company.full_name:
-                        company.full_name = parsed["full_name"]
-                    if parsed["status"] and not company.status:
-                        company.status = parsed["status"]
-                    if parsed["okved_main"] and not company.okved_main:
-                        company.okved_main = parsed["okved_main"]
-                    if parsed["region_code"] and not company.region_code:
-                        company.region_code = parsed["region_code"]
-                    if parsed["address"] and not company.address:
-                        company.address = parsed["address"]
+                    if name and not company.name:
+                        company.name = str(name)[:500]
+                    if parsed.get("full_name") and not company.full_name:
+                        company.full_name = str(parsed["full_name"])[:1000]
+                    if parsed.get("status") and not company.status:
+                        company.status = str(parsed["status"])[:120]
+                    if main_okved and not company.okved_main:
+                        company.okved_main = str(main_okved)[:20]
+                    if parsed.get("region") and not company.region:
+                        company.region = str(parsed["region"])[:255]
+                    if parsed.get("region_code") and not company.region_code:
+                        company.region_code = str(parsed["region_code"])[:10]
+                    if parsed.get("city") and not company.city:
+                        company.city = str(parsed["city"])[:255]
+                    if parsed.get("address") and not company.address:
+                        company.address = str(parsed["address"])
+                    if website and not company.website:
+                        company.website = str(website)
+                        company.website_domain = str(domain) if domain else None
                     existing_codes = list(company.okved_codes or [])
                     for code in okved_codes:
                         if code not in existing_codes:
                             existing_codes.append(code)
                     company.okved_codes = existing_codes
-                    company.origins = merge_origin(company.origins, parsed["origin"])
+                    if parsed.get("emails"):
+                        existing_emails = list(company.emails or [])
+                        for email in parsed["emails"]:
+                            if email not in existing_emails:
+                                existing_emails.append(email)
+                        company.emails = existing_emails
+                    if parsed.get("phones"):
+                        existing_phones = list(company.phones or [])
+                        for phone in parsed["phones"]:
+                            if phone not in existing_phones:
+                                existing_phones.append(phone)
+                        company.phones = existing_phones
+                    if isinstance(origin, dict):
+                        company.origins = merge_origin(company.origins, origin)
 
                 if not await repo.run_link_exists(self.run_id, company.id):
                     await repo.add_run_link(
                         self.run_id,
                         company.id,
                         provider,
-                        matched_okved[:20],
+                        matched_okved[:20] if matched_okved else None,
                     )
                     linked_new += 1
             await repo.commit()

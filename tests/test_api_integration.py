@@ -359,6 +359,7 @@ async def test_company_search_run_is_enqueued(api_env: ApiEnv) -> None:
     assert run["params"] == {
         "providers": ["checko"],
         "okved_codes": ["23.20", "23.20.10"],
+        "keywords": [],
         "region": "77",
         "active_only": True,
     }

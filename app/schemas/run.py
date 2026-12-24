@@ -5,14 +5,17 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from app.parser.config import KeywordConfig
 
+CompanySearchProvider = Literal["checko", "productcenter", "proizvoditel_rf"]
 
-def _default_providers() -> list[Literal["checko"]]:
+
+def _default_providers() -> list[CompanySearchProvider]:
     return ["checko"]
 
 
 class CompanySearchParams(BaseModel):
-    providers: list[Literal["checko"]] = Field(default_factory=_default_providers)
+    providers: list[CompanySearchProvider] = Field(default_factory=_default_providers)
     okved_codes: list[str] = Field(min_length=1)
+    keywords: list[str] = Field(default_factory=list)
     region: str | None = None
     active_only: bool = True
 

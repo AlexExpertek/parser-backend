@@ -57,6 +57,7 @@ class RunService:
             search_params = company_search or {}
             params["providers"] = search_params.get("providers") or ["checko"]
             params["okved_codes"] = search_params.get("okved_codes") or []
+            params["keywords"] = search_params.get("keywords") or []
             params["region"] = search_params.get("region")
             params["active_only"] = bool(search_params.get("active_only", True))
             job_function = "run_company_search_job"

@@ -107,6 +107,9 @@ uv run playwright install chromium
 | GET | `/api/v1/runs/{id}/export?format=csv\|xlsx` | Экспорт результатов |
 | GET/POST | `/api/v1/sources` | Список / создание источника |
 | GET/PUT/DELETE | `/api/v1/sources/{id}` | Просмотр / изменение / удаление источника |
+| GET/POST | `/api/v1/industries` | Дерево отраслей / создание отрасли или подотрасли |
+| GET/PUT/DELETE | `/api/v1/industries/{id}` | Просмотр / изменение / удаление отрасли (лист без компаний) |
+| PUT | `/api/v1/companies/{id}/industry` | Привязать компанию к отрасли/подотрасли |
 | GET | `/api/v1/companies` | Список найденных компаний (`run_id`, `q`, `has_website`, `region`) |
 | GET | `/api/v1/companies/{id}` | Карточка компании |
 | POST | `/api/v1/companies/{id}/enrich` | Загрузить сайт и контакты компании из Checko (1 запрос к API) |

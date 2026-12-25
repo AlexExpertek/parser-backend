@@ -220,6 +220,22 @@ RAG, Битрикс24, рассылка и планировщик в текущ�
 - Если для источника с `auth` не заданы переменные окружения с логином/паролем — источник завершается ошибкой (`SourceAuthError`), запись в лог и `errors_count`.
 - При ошибке сохранения сессии обход не прерывается (warning в лог). Контекст браузера и cookies httpx очищаются после каждого источника.
 
+### 4.11. Отрасли (дерево)
+
+- Отрасли хранятся в виде дерева: корневая отрасль (`parent_id = null`) может содержать подотрасли (подкатегории) любой глубины; у одного узла может быть много дочерних.
+- Поля отрасли: `id`, `parent_id` (self-FK на `industries.id`, `ON DELETE RESTRICT`), `name` (обязательное, 1–255), `description` (опционально, текст), `sort_order` (целое, по умолчанию 0), `created_at`, `updated_at`.
+- Внутри одного родителя названия дочерних отраслей не должны повторяться (case-insensitive); проверка на уровне сервиса → `409`. Названия на разных уровнях/ветках могут совпадать.
+- Иерархия без циклов: при изменении `parent_id` запрещено делать родителем сам узел или любого его потомка (`422`/`409`).
+- Удаление: только лист без привязанных компаний; если есть дочерние отрасли или компании с `industry_id = id` — `409` с предложением сначала удалить/перенести дочерние элементы или отвязать компании.
+- API:
+  - `GET /api/v1/industries` — дерево отраслей: массив корневых узлов, у каждого `children` (рекурсивно), сортировка по `sort_order`, затем `name`;
+  - `GET /api/v1/industries/{id}` — узел с `children` и `parent_id`; `404` если нет;
+  - `POST /api/v1/industries` — создать отрасль/подотрасль: `{name, parent_id?, description?, sort_order?}`; `201`, ошибки `404` (родитель не найден), `409` (дубль имени у родителя), `422`;
+  - `PUT /api/v1/industries/{id}` — изменить `name`, `parent_id`, `description`, `sort_order`; проверка циклов и дублей; `200`/`404`/`409`/`422`;
+  - `DELETE /api/v1/industries/{id}` — удалить лист; `204`/`404`/`409`.
+- Компании могут быть привязаны к отрасли/подотрасли: `companies.industry_id` FK на `industries.id` `ON DELETE SET NULL`, nullable; `PUT /api/v1/companies/{id}/industry` с `{industry_id: int | null}` (проверка существования отрасли, `404`/`422`); в `CompanyResponse` поле `industry_id`, в `GET /companies` фильтр `industry_id` (включая дочерние отрасли выбранного узла).
+- Аутентификация: все эндпоинты `/industries` и изменение отрасли компании защищены JWT, как и остальные административные API.
+
 ---
 
 ## 5. Архитектура
@@ -285,8 +301,11 @@ Application: AuthService, RunService, PipelineService, EventBus, ExportService
 
 Для `company_search`: `params` содержит `providers`, `okved_codes`, `keywords`, `regions` (список кодов регионов; пусто — вся Россия), `active_only`; `pages_processed` — количество запросов к Checko/шагов по каталогам, `items_found` — количество компаний, привязанных к задаче.
 
+### `industries`
+`id`, `parent_id` FK на `industries.id` RESTRICT nullable, `name`, `description`, `sort_order` (по умолчанию 0), `created_at`, `updated_at`. Индекс по `parent_id`. Хранит дерево отраслей и подотраслей (подкатегорий); подробности — в разделе 4.11.
+
 ### `companies`
-`id`, `inn` (unique nullable), `ogrn`, `name`, `full_name`, `status`, `okved_main`, `okved_codes` JSONB, `region`, `region_code`, `city`, `address`, `website`, `website_domain` (index), `emails` JSONB, `phones` JSONB, `origins` JSONB (список источников: `{provider, external_id, url}`), `source_id` FK SET NULL, `created_at`, `updated_at`.
+`id`, `inn` (unique nullable), `ogrn`, `name`, `full_name`, `status`, `okved_main`, `okved_codes` JSONB, `region`, `region_code`, `city`, `address`, `website`, `website_domain` (index), `emails` JSONB, `phones` JSONB, `origins` JSONB (список источников: `{provider, external_id, url}`), `source_id` FK SET NULL, `industry_id` FK SET NULL на `industries.id` (nullable, индекс), `created_at`, `updated_at`.
 
 ### `run_companies`
 `run_id` FK CASCADE, `company_id` FK CASCADE, `provider`, `matched_okved`, `created_at`; PK (`run_id`, `company_id`). Связывает компании с задачей поиска и обеспечивает дедупликацию в выдаче задачи.
@@ -340,6 +359,12 @@ Application: AuthService, RunService, PipelineService, EventBus, ExportService
 | GET | `/companies/{id}` | Карточка компании; 404 если нет |
 | POST | `/companies/{id}/enrich` | Загрузить контакты и сайт через Checko `/company` (тратит 1 запрос из дневного лимита); 429/502/503 при ошибках Checko |
 | POST | `/companies/{id}/source` | Создать источник парсера из сайта компании (ключ `co-{ИНН}`, включает `include_patterns` по домену); 201 `SourceResponse`; 400 если сайт не указан |
+| PUT | `/companies/{id}/industry` | Привязать компанию к отрасли/подотрасли (`{industry_id: int \| null}`); 404/422 |
+| GET | `/industries` | Дерево отраслей: корневые узлы с рекурсивным `children`, сортировка `sort_order`, `name` |
+| GET | `/industries/{id}` | Узел отрасли с `children`; 404 если нет |
+| POST | `/industries` | Создать отрасль/подотрасль (`{name, parent_id?, description?, sort_order?}`); 201; 404/409/422 |
+| PUT | `/industries/{id}` | Изменить отрасль (название, родитель, описание, порядок); проверка циклов и дублей; 200/404/409/422 |
+| DELETE | `/industries/{id}` | Удалить лист без компаний; 204/404/409 |
 | GET | `/runs/{id}/export?format=csv\|xlsx` | Файл с `Content-Disposition: attachment`; 404 если запуска нет |
 | GET | `/items/export?run_id&source_id&q&format=csv\|xlsx` | Файл экспорта товаров по фильтрам (`items.csv`/`items.xlsx`) |
 | GET | `/search-settings` | Активная версия глобального словаря + метаданные |
@@ -356,7 +381,9 @@ Application: AuthService, RunService, PipelineService, EventBus, ExportService
 
 `SourceResponse`: поля `sources` + `created_at/updated_at`.
 `SourceCreateRequest` / `SourceUpdateRequest`: `key` (латиница в нижнем регистре, цифры, `-`, `_`, до 100), `name`, `base_url` (`http/https`), `start_urls` (если пусто — `[base_url]`), `mode` (`auto`/`http`/`browser`), `max_pages` (1–100000 или null), `max_depth` (0–50 или null), `delay_seconds` (0–3600 или null), `obey_robots`, `include_patterns`, `exclude_patterns`, `product_link_patterns`, `selectors` (JSON-объект), `auth` (JSON-объект, валидируется по `SourceAuthConfig`), `enabled`.
-`CompanyResponse`: `id, inn, ogrn, name, full_name, status, okved_main, okved_codes, region, region_code, city, address, website, website_domain, emails, phones, origins, source_id, created_at, updated_at`.
+`CompanyResponse`: `id, inn, ogrn, name, full_name, status, okved_main, okved_codes, region, region_code, city, address, website, website_domain, emails, phones, origins, source_id, industry_id, created_at, updated_at`.
+`IndustryResponse`: `id, parent_id, name, description, sort_order, children` (рекурсивно), `created_at, updated_at`.
+`IndustryCreateRequest` / `IndustryUpdateRequest`: `name` (1–255), `parent_id` (int | null), `description` (string | null), `sort_order` (int, по умолчанию 0).
 `CompanySearchParams`: `providers` (`checko` / `productcenter` / `proizvoditel_rf`, минимум 1), `okved_codes` (обязательны при выбранном Checko), `keywords` (обязательны при выбранных ProductCenter/Производитель.рф; передаются как есть, без автоматического маппинга по ОКВЭД), `regions` (список двухзначных кодов регионов; пусто — вся Россия; Checko делает отдельный запрос на каждый код ОКВЭД × регион), `active_only`.
 
 Swagger UI: `/docs`, ReDoc: `/redoc`, OpenAPI: `/openapi.json`.
@@ -553,7 +580,8 @@ uv run playwright install chromium   # один раз, при необходи�
 - настройки поиска: seed v1 при `GET /search-settings`, `PUT` создаёт новую активную версию, `GET /history` содержит все версии, `POST /{version}/restore` создаёт новую версию, `POST /preview` возвращает совпадение/скоринг, пустые правила → 422; все эндпоинты защищены JWT;
 - запуски: `POST /runs` (201, задача помещается в фейковый ARQ pool, в `params` сохраняются `search_config` и версия словаря), `GET /runs`, `GET /runs/{id}`, `POST /runs/{id}/cancel`;
 - компании: `POST /runs` с `kind=company_search` (очередь `run_company_search_job`), `CompanySearchService` с фейковым Checko (upsert и дедупликация по ИНН, `run_companies`, статистика, логи, ошибки → `failed`), клиент Checko (парсинг, параметры запроса, дневной лимит в Redis, отсутствие ключа), `GET /companies`, `POST /companies/{id}/enrich`, `POST /companies/{id}/source`;
-- каталоги ProductCenter и Производитель.рф (`tests/test_catalog_search.py`): нормализация ключевых слов из задачи, sitemap-поиск по транслитерированным slug, парсинг карточек (ИНН/ОГРН/сайт/контакты/город), объединение и дедупликация с Checko по ИНН/домену в одной задаче; валидация обязательности `okved_codes` для Checko и `keywords` для каталогов.
+- каталоги ProductCenter и Производитель.рф (`tests/test_catalog_search.py`): нормализация ключевых слов из задачи, sitemap-поиск по транслитерированным slug, парсинг карточек (ИНН/ОГРН/сайт/контакты/город), объединение и дедупликация с Checko по ИНН/домену в одной задаче; валидация обязательности `okved_codes` для Checko и `keywords` для каталогов;
+- отрасли: тесты API дерева (`GET/POST/PUT/DELETE /industries`), вложенность нескольких уровней, запрет дублей имён у родителя, запрет циклов, запрет удаления узла с детьми/компаниями, привязка компании (`PUT /companies/{id}/industry`) и фильтр компаний по отрасли с потомками.
 
 ### Интеграционные тесты Pipeline
 

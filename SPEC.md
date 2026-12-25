@@ -1,6 +1,6 @@
 # Спецификация проекта Parser Backend
 
-**Дата:** 24.12.2026  
+**Дата:** 25.12.2026  
 **Репозиторий:** `parser-backend` (ветка `feature/parser-mvp`)  
 **Статус:** backend и SPA-админка (`parser-frontend`, Vue 3 + Vite) интегрированы и работают с реальными PostgreSQL/Redis/ARQ. RAG, Битрикс24 и рассылка — следующие этапы.
 
@@ -38,12 +38,18 @@ RAG, Битрикс24, рассылка и планировщик в текущ�
 - Источники: стартовый список в `config/sources.yaml` (Метапром, КУМЗ, РУСАЛ, Металлсервис,
   РЕАЛИТ, Алюмет) загружается в БД при первом запуске; дальше источники управляются через
   REST API и UI (создание, редактирование, включение/отключение, удаление с защитой истории).
-- Компании: отдельная задача `company_search` ищет организации в **Checko API** по кодам ОКВЭД
-  и регионам (бесплатный тариф — 100 запросов/сутки, счётчик в Redis) и в каталогах **ProductCenter** и
-  **Производитель.рф** через их sitemap по ключевым словам, переданным в задаче (транслитерация
-  slug, парсинг карточек). Результаты сохраняются в `companies` с дедупликацией
-  по ИНН/домену и связью с задачей (`run_companies`); контакты и сайт Checko догружаются
-  по кнопке (`/company`, 1 запрос), затем из сайта компании создаётся источник парсера.
+- Компании: отдельная задача `company_search` ищет организации через четырёх провайдеров:
+  **Checko API** (по кодам ОКВЭД и регионам; бесплатный тариф — 100 запросов/сутки, счётчик в Redis),
+  **ProductCenter** и **Производитель.рф** (sitemap + карточки каталогов по ключевым словам, транслитерация slug),
+  **Google Custom Search JSON API** (по ключевым словам, запросы вида `<слово> производитель`; 100 запросов/сутки,
+  счётчик в Redis; из выдачи берутся сайты компаний, парсятся название, ИНН/ОГРН, e-mail, телефоны; соцсети,
+  поисковики и маркетплейсы исключаются). Провайдеры реализованы через общий реестр `app/services/company_providers.py`
+  (`CheckoProvider`, `CatalogProvider`, `GoogleProvider`). Результаты сохраняются в `companies` с дедупликацией
+  по ИНН/домену/названию (case-insensitive для кириллицы) и связью с задачей (`run_companies`); контакты и сайт Checko
+  догружаются по кнопке (`/company`, 1 запрос), затем из сайта компании создаётся источник парсера.
+- Сферы (отрасли): дерево сфер любой глубины с ключевыми словами; товары связываются со сферами many-to-many
+  (`item_industries`) автоматически по `keywords` при парсинге/пересчёте или вручную; ручные привязки не
+  перезаписываются автоклассификацией.
 - Поля товара: наименование, артикул, e-mail, телефон, описание, характеристики, URL страницы,
   источник, ключевые слова, скоринг (взвешенные баллы).
 - Несколько e-mail/телефонов на странице: сохраняются все уникальные (в `emails`/`phones`), первые значения — также в `email`/`phone`.
@@ -100,7 +106,7 @@ RAG, Битрикс24, рассылка и планировщик в текущ�
 - Создание запуска: запись в `crawl_runs` (`queued`), параметры в `params` (`source_keys`, если передан), постановка ARQ-задачи `run_parser_job(run_id)` с `_job_id=f"run-{id}"`.
 - Состояния: `queued → running → completed / failed / cancelled`.
 - Если очередь недоступна, API возвращает `503`, запуск помечается `failed`.
-- Перед стартом и между батчами проверяется отмена: флаг `cancel_requested` в БД и Redis-ключ `run:{id}:cancel` (TTL 86400). Если отмена запрошена до старта — запуск сразу `cancelled`.
+- Перед стартом и между батчами проверяется отмена: флаг `cancel_requested` в БД и Redis-ключ `run:{id}:cancel` (TTL 86400). Если отмена запрошена до старта — запуск сразу `cancelled`. Отмена принимается только для задач в статусах `queued`/`running`; для завершённых задач `cancel_requested` не меняется, Redis-ключ не выставляется (`POST /runs/{id}/cancel` возвращает задачу как есть, WS-команда отвечает `status: "rejected"`).
 - Ошибка источника/страницы не валит весь запуск: она логируется и увеличивает `errors_count`; при фатальной ошибке запуск получает `failed` с `error_message`.
 
 ### 4.2. Обход сайтов
@@ -194,9 +200,10 @@ RAG, Битрикс24, рассылка и планировщик в текущ�
 
 - CSV: UTF-8 с BOM (`utf-8-sig`), стандартный `csv`, заголовки на русском.
 - XLSX: `openpyxl`, лист `items`.
-- Колонки: ID, Наименование, Артикул, E-mail, Телефон, E-mail (все), Телефоны (все), Описание, Характеристики (JSON), URL страницы, Источник (`name (key)`), Ключевые слова, Скоринг, Дата.
+- Колонки: ID, Наименование, Артикул, E-mail, Телефон, E-mail (все), Телефоны (все), Описание, Характеристики (JSON), URL страницы, Источник (`name (key)`), Ключевые слова, Сферы (имена через запятую), Скоринг, Дата.
+- Защита от formula injection: строковые значения, начинающиеся с `=`, `+`, `-`, `@`, `\t`, `\r`, экранируются префиксом `'` в CSV и XLSX.
 - `GET /api/v1/runs/{id}/export?format=csv|xlsx` — экспорт товаров конкретной задачи (404 если задачи нет).
-- `GET /api/v1/items/export?run_id=&source_id=&q=&format=csv|xlsx` — экспорт товаров по тем же фильтрам,
+- `GET /api/v1/items/export?run_id=&source_id=&q=&industry_id=&format=csv|xlsx` — экспорт товаров по тем же фильтрам,
   что и `GET /items` (без фильтров — все товары); файл `items.csv`/`items.xlsx`.
 - Экспорт генерируется на лету и не сохраняется на диск.
 
@@ -220,21 +227,25 @@ RAG, Битрикс24, рассылка и планировщик в текущ�
 - Если для источника с `auth` не заданы переменные окружения с логином/паролем — источник завершается ошибкой (`SourceAuthError`), запись в лог и `errors_count`.
 - При ошибке сохранения сессии обход не прерывается (warning в лог). Контекст браузера и cookies httpx очищаются после каждого источника.
 
-### 4.11. Отрасли (дерево)
+### 4.11. Сферы (отрасли, дерево) и привязка товаров
 
-- Отрасли хранятся в виде дерева: корневая отрасль (`parent_id = null`) может содержать подотрасли (подкатегории) любой глубины; у одного узла может быть много дочерних.
-- Поля отрасли: `id`, `parent_id` (self-FK на `industries.id`, `ON DELETE RESTRICT`), `name` (обязательное, 1–255), `description` (опционально, текст), `sort_order` (целое, по умолчанию 0), `created_at`, `updated_at`.
-- Внутри одного родителя названия дочерних отраслей не должны повторяться (case-insensitive); проверка на уровне сервиса → `409`. Названия на разных уровнях/ветках могут совпадать.
-- Иерархия без циклов: при изменении `parent_id` запрещено делать родителем сам узел или любого его потомка (`422`/`409`).
-- Удаление: только лист без привязанных компаний; если есть дочерние отрасли или компании с `industry_id = id` — `409` с предложением сначала удалить/перенести дочерние элементы или отвязать компании.
+- Сферы хранятся в виде дерева: корневой узел (`parent_id = null`) может содержать подкатегории любой глубины; у одного узла может быть много дочерних.
+- Поля сферы: `id`, `parent_id` (self-FK на `industries.id`, `ON DELETE RESTRICT`), `name` (обязательное, 1–255), `description` (опционально, текст), `keywords` (`JSONB`, список слов/фраз для автоклассификации, по умолчанию `[]`), `created_at`, `updated_at`. Поле `sort_order` отсутствует; соседи сортируются по `name` (case-insensitive, ICU-коллация `und-x-icu`), затем по `id`.
+- Внутри одного родителя названия дочерних сфер не должны повторяться (case-insensitive, ICU-коллация до `lower()`); проверка на уровне сервиса → `409`. На разных уровнях/ветках одинаковые названия допустимы.
+- Иерархия без циклов: при изменении `parent_id` запрещено делать родителем сам узел или любого его потомка (`409`).
+- Удаление: только лист (без дочерних сфер); при наличии детей — `409`. Связи товаров с удаляемой сферой удаляются каскадно (`item_industries` FK `ON DELETE CASCADE`), сами товары сохраняются. Привязка компаний к сферам в текущей реализации не реализована.
 - API:
-  - `GET /api/v1/industries` — дерево отраслей: массив корневых узлов, у каждого `children` (рекурсивно), сортировка по `sort_order`, затем `name`;
-  - `GET /api/v1/industries/{id}` — узел с `children` и `parent_id`; `404` если нет;
-  - `POST /api/v1/industries` — создать отрасль/подотрасль: `{name, parent_id?, description?, sort_order?}`; `201`, ошибки `404` (родитель не найден), `409` (дубль имени у родителя), `422`;
-  - `PUT /api/v1/industries/{id}` — изменить `name`, `parent_id`, `description`, `sort_order`; проверка циклов и дублей; `200`/`404`/`409`/`422`;
+  - `GET /api/v1/industries` — дерево: массив корневых узлов, у каждого `children` (рекурсивно), `items_count` (количество уникальных товаров в поддереве, включая дочерние сферы), `keywords`, `description`, `created_at`, `updated_at`;
+  - `GET /api/v1/industries/{id}` — узел с `children`; `404` если нет;
+  - `POST /api/v1/industries` — создать сферу/подкатегорию: `{name, parent_id?, description?, keywords?}`; `201`, ошибки `404` (родитель не найден), `409` (дубль имени у родителя), `422`;
+  - `PUT /api/v1/industries/{id}` — изменить `name`, `parent_id`, `description`, `keywords`; проверка циклов и дублей; `200`/`404`/`409`/`422`;
   - `DELETE /api/v1/industries/{id}` — удалить лист; `204`/`404`/`409`.
-- Компании могут быть привязаны к отрасли/подотрасли: `companies.industry_id` FK на `industries.id` `ON DELETE SET NULL`, nullable; `PUT /api/v1/companies/{id}/industry` с `{industry_id: int | null}` (проверка существования отрасли, `404`/`422`); в `CompanyResponse` поле `industry_id`, в `GET /companies` фильтр `industry_id` (включая дочерние отрасли выбранного узла).
-- Аутентификация: все эндпоинты `/industries` и изменение отрасли компании защищены JWT, как и остальные административные API.
+- Связь товаров и сфер — **many-to-many** через `item_industries` (`item_id`, `industry_id`, `is_manual`, `created_at`; PK `(item_id, industry_id)`). У товара может быть несколько сфер; в `ItemResponse` — `industries: [{id, name}]`.
+- **Автоматическая классификация:** `IndustryClassifier` (`app/parser/filter/industries.py`) сравнивает `name`, `description`, `characteristics` товара с `keywords` сфер (лемматизация pymorphy3, сравнение по последовательности лемм). Выбираются сферы с максимальным числом совпадений; при равенстве — более глубокая; если среди лидеров есть предок и потомок, предок отбрасывается (остаётся более конкретная сфера); результат ограничен 5 сферами. При сохранении товара в pipeline для товаров без ручного переопределения создаются auto-связи (`is_manual=false`).
+- **Ручная привязка:** `PUT /api/v1/items/{id}/industries` с `{industry_ids: int[]}` заменяет набор сфер товара (пустой список допустим) и выставляет `is_manual=true` у связей и `items.industries_manual=true`; после этого автоклассификация и пересчёт не трогают товар. Проверка существования сфер: `422` при неизвестных id; `404` если товара нет.
+- **Пересчёт существующих товаров:** при создании сферы с непустыми `keywords`, при изменении `keywords` или `parent_id`, а также при удалении сферы с непустыми `keywords` запускается `IndustryService.reclassify_items()`: товары без ручного переопределения обрабатываются батчами по 500, связи обновляются diff'ом (удаляются только исчезнувшие auto-связи и добавляются новые); товары вне батча, ручные привязки и новые товары, добавленные парсером параллельно, не затрагиваются. Пересчёт и ручное назначение сериализуются PostgreSQL advisory-lock (`727270`).
+- **Фильтрация:** `GET /api/v1/items`, `GET /api/v1/runs/{id}/items`, `GET /api/v1/items/export` поддерживают `industry_id` — возвращаются товары выбранной сферы и всех её дочерних сфер (рекурсивный обход дерева). Несуществующий `industry_id` даёт пустую выдачу.
+- Аутентификация: все эндпоинты `/industries`, изменение сфер товара и фильтры защищены JWT, как и остальные административные API.
 
 ---
 
@@ -260,7 +271,7 @@ Application: AuthService, RunService, PipelineService, EventBus, ExportService
 
 - **`app/api`** — тонкие роутеры, зависимости (`get_current_user`, сессия БД, Redis, ARQ pool).
 - **`app/ws`** — WebSocket-роутер, snapshot, подписка на Redis Pub/Sub, обработка команд, forward событий.
-- **`app/services`** — бизнес-логика и оркестрация.
+- **`app/services`** — бизнес-логика и оркестрация. `CompanySearchService` оркестрирует провайдеров компаний через реестр `company_providers.py` (`CheckoProvider`, `CatalogProvider` для ProductCenter/Производитель.рф, `GoogleProvider`); общие функции разбора карточек сайтов и HTTP-клиент — в `site_parsing.py`; `IndustryService` отвечает за дерево сфер, ручную привязку и батч-пересчёт товаров; `ExportService` — CSV/XLSX с экранированием формул.
 - **`app/parser`** — независимый доменный слой парсинга.
 - **`app/repositories`** — доступ к данным.
 - **`app/db`** — engine/session (async SQLAlchemy + asyncpg), ORM-модели, enums.
@@ -302,10 +313,13 @@ Application: AuthService, RunService, PipelineService, EventBus, ExportService
 Для `company_search`: `params` содержит `providers`, `okved_codes`, `keywords`, `regions` (список кодов регионов; пусто — вся Россия), `active_only`; `pages_processed` — количество запросов к Checko/шагов по каталогам, `items_found` — количество компаний, привязанных к задаче.
 
 ### `industries`
-`id`, `parent_id` FK на `industries.id` RESTRICT nullable, `name`, `description`, `sort_order` (по умолчанию 0), `created_at`, `updated_at`. Индекс по `parent_id`. Хранит дерево отраслей и подотраслей (подкатегорий); подробности — в разделе 4.11.
+`id`, `parent_id` FK на `industries.id` RESTRICT nullable, `name`, `description`, `keywords` JSONB (список строк, по умолчанию `[]`), `created_at`, `updated_at`. Индекс по `parent_id`. `sort_order` отсутствует. Хранит дерево сфер/подкатегорий; подробности — в разделе 4.11.
+
+### `item_industries`
+`item_id` FK на `items.id` CASCADE, `industry_id` FK на `industries.id` CASCADE, `is_manual` boolean (по умолчанию `false`), `created_at`; PK (`item_id`, `industry_id`), индекс по `industry_id`. Связь many-to-many товаров и сфер; `is_manual=true` — ручная привязка (не перезаписывается автоклассификацией).
 
 ### `companies`
-`id`, `inn` (unique nullable), `ogrn`, `name`, `full_name`, `status`, `okved_main`, `okved_codes` JSONB, `region`, `region_code`, `city`, `address`, `website`, `website_domain` (index), `emails` JSONB, `phones` JSONB, `origins` JSONB (список источников: `{provider, external_id, url}`), `source_id` FK SET NULL, `industry_id` FK SET NULL на `industries.id` (nullable, индекс), `created_at`, `updated_at`.
+`id`, `inn` (unique nullable), `ogrn`, `name`, `full_name`, `status`, `okved_main`, `okved_codes` JSONB, `region`, `region_code`, `city`, `address`, `website`, `website_domain` (index), `emails` JSONB, `phones` JSONB, `origins` JSONB (список источников: `{provider, external_id, url}`), `source_id` FK SET NULL, `created_at`, `updated_at`. Поля `industry_id` нет (привязка компаний к сферам не реализована).
 
 ### `run_companies`
 `run_id` FK CASCADE, `company_id` FK CASCADE, `provider`, `matched_okved`, `created_at`; PK (`run_id`, `company_id`). Связывает компании с задачей поиска и обеспечивает дедупликацию в выдаче задачи.
@@ -314,7 +328,7 @@ Application: AuthService, RunService, PipelineService, EventBus, ExportService
 `id`, `run_id` FK CASCADE, `source_id` FK CASCADE, `url`, `final_url`, `status_code`, `fetch_mode`, `depth`, `content_hash`, `raw_path`, `is_relevant`, `created_at`.
 
 ### `items`
-`id`, `run_id` FK CASCADE, `source_id` FK CASCADE, `page_id` FK SET NULL, `url`, `name`, `article`, `email`, `phone`, `emails` JSONB, `phones` JSONB, `description`, `characteristics` JSONB, `keywords` JSONB, `score`, `created_at`.
+`id`, `run_id` FK CASCADE, `source_id` FK CASCADE, `page_id` FK SET NULL, `url`, `name`, `article`, `email`, `phone`, `emails` JSONB, `phones` JSONB, `description`, `characteristics` JSONB, `keywords` JSONB, `score`, `industries_manual` boolean (по умолчанию `false` — ручное переопределение сфер), `created_at`. Связь со сферами — через `item_industries`.
 
 ### `run_logs`
 `id`, `run_id` FK CASCADE, `level`, `message`, `created_at`.
@@ -343,13 +357,14 @@ Application: AuthService, RunService, PipelineService, EventBus, ExportService
 | GET | `/health/ready` | Проверка `SELECT 1` в PostgreSQL и `PING` Redis; 200 или 503 |
 | POST | `/auth/login` | `{username, password}` → `{access_token, token_type}`; 401 при ошибке |
 | GET | `/auth/me` | `{id, username}` |
-| POST | `/runs` | Создать задачу; для обхода — `{"source_keys": [...], "search_config": {...}}`, для поиска компаний — `{"kind": "company_search", "company_search": {"providers": ["checko", "productcenter", "proizvoditel_rf"], "okved_codes": [...], "keywords": [...], "regions": ["77"], "active_only": true}}`; 201 `RunResponse`; 503 если очередь недоступна |
+| POST | `/runs` | Создать задачу; для обхода — `{"source_keys": [...], "search_config": {...}}`, для поиска компаний — `{"kind": "company_search", "company_search": {"providers": ["checko", "productcenter", "proizvoditel_rf", "google"], "okved_codes": [...], "keywords": [...], "regions": ["77"], "active_only": true}}`; 201 `RunResponse`; 503 если очередь недоступна |
 | GET | `/runs?limit&offset` | `{items: RunResponse[], total, limit, offset}` |
 | GET | `/runs/{id}` | `RunResponse` или 404 |
-| POST | `/runs/{id}/cancel` | Выставляет `cancel_requested`, Redis-ключ отмены; возвращает запуск |
+| POST | `/runs/{id}/cancel` | Выставляет `cancel_requested` и Redis-ключ отмены только для `queued`/`running`; для завершённых задач возвращает запуск без изменений; возвращает запуск |
 | GET | `/runs/{id}/logs?limit` | Логи запуска (последние N, в хронологическом порядке) |
-| GET | `/items?run_id&source_id&q&limit&offset` | Товары; `q` ищет по name/description/article/email/url (ILIKE) |
-| GET | `/runs/{id}/items?source_id&q&limit&offset` | Товары запуска; 404 если запуска нет |
+| GET | `/items?run_id&source_id&q&industry_id&limit&offset` | Товары; `q` ищет по name/description/article/email/url (ILIKE); `industry_id` фильтрует по сфере и всем её дочерним сферам |
+| GET | `/runs/{id}/items?source_id&q&industry_id&limit&offset` | Товары запуска; 404 если запуска нет |
+| PUT | `/items/{id}/industries` | Заменить сферы товара вручную (`{industry_ids: int[]}`); выставляет `industries_manual=true`; 200 `ItemResponse`; 404 если товара нет; 422 при неизвестных сферах |
 | GET | `/sources` | Список источников |
 | POST | `/sources` | Создать источник (`SourceCreateRequest`); 201; 409 при занятом `key`; 422 при ошибках валидации |
 | GET | `/sources/{id}` | Источник по ID; 404 если нет |
@@ -359,14 +374,13 @@ Application: AuthService, RunService, PipelineService, EventBus, ExportService
 | GET | `/companies/{id}` | Карточка компании; 404 если нет |
 | POST | `/companies/{id}/enrich` | Загрузить контакты и сайт через Checko `/company` (тратит 1 запрос из дневного лимита); 429/502/503 при ошибках Checko |
 | POST | `/companies/{id}/source` | Создать источник парсера из сайта компании (ключ `co-{ИНН}`, включает `include_patterns` по домену); 201 `SourceResponse`; 400 если сайт не указан |
-| PUT | `/companies/{id}/industry` | Привязать компанию к отрасли/подотрасли (`{industry_id: int \| null}`); 404/422 |
-| GET | `/industries` | Дерево отраслей: корневые узлы с рекурсивным `children`, сортировка `sort_order`, `name` |
-| GET | `/industries/{id}` | Узел отрасли с `children`; 404 если нет |
-| POST | `/industries` | Создать отрасль/подотрасль (`{name, parent_id?, description?, sort_order?}`); 201; 404/409/422 |
-| PUT | `/industries/{id}` | Изменить отрасль (название, родитель, описание, порядок); проверка циклов и дублей; 200/404/409/422 |
-| DELETE | `/industries/{id}` | Удалить лист без компаний; 204/404/409 |
+| GET | `/industries` | Дерево сфер: корневые узлы с рекурсивным `children`, `items_count`, `keywords`; сортировка по `name` (ICU, case-insensitive), затем `id` |
+| GET | `/industries/{id}` | Узел сферы с `children`; 404 если нет |
+| POST | `/industries` | Создать сферу/подкатегорию (`{name, parent_id?, description?, keywords?}`); 201; 404/409/422 |
+| PUT | `/industries/{id}` | Изменить сферу (название, родитель, описание, `keywords`); проверка циклов и дублей; 200/404/409/422; при смене `keywords`/`parent_id` запускается пересчёт товаров |
+| DELETE | `/industries/{id}` | Удалить лист; связи с товарами удаляются каскадно; 204/404/409 (есть подкатегории) |
 | GET | `/runs/{id}/export?format=csv\|xlsx` | Файл с `Content-Disposition: attachment`; 404 если запуска нет |
-| GET | `/items/export?run_id&source_id&q&format=csv\|xlsx` | Файл экспорта товаров по фильтрам (`items.csv`/`items.xlsx`) |
+| GET | `/items/export?run_id&source_id&q&industry_id&format=csv\|xlsx` | Файл экспорта товаров по фильтрам (`items.csv`/`items.xlsx`) |
 | GET | `/search-settings` | Активная версия глобального словаря + метаданные |
 | PUT | `/search-settings` | `{config, comment?}` → валидация и новая активная версия словаря |
 | GET | `/search-settings/history?limit&offset` | `{items: SearchSettingsResponse[], total}` — все версии (limit 1–200) |
@@ -377,14 +391,15 @@ Application: AuthService, RunService, PipelineService, EventBus, ExportService
 
 `RunResponse`: `id, kind, status, trigger, cancel_requested, pages_processed, items_found, errors_count, error_message, params, created_at, started_at, finished_at`.
 
-`ItemResponse`: `id, run_id, source_id, page_id, url, name, article, email, phone, emails, phones, description, characteristics, keywords, score, created_at`.
+`ItemResponse`: `id, run_id, source_id, page_id, url, name, article, email, phone, emails, phones, description, characteristics, keywords, score, industries` (список `{id, name}`), `created_at`.
 
 `SourceResponse`: поля `sources` + `created_at/updated_at`.
 `SourceCreateRequest` / `SourceUpdateRequest`: `key` (латиница в нижнем регистре, цифры, `-`, `_`, до 100), `name`, `base_url` (`http/https`), `start_urls` (если пусто — `[base_url]`), `mode` (`auto`/`http`/`browser`), `max_pages` (1–100000 или null), `max_depth` (0–50 или null), `delay_seconds` (0–3600 или null), `obey_robots`, `include_patterns`, `exclude_patterns`, `product_link_patterns`, `selectors` (JSON-объект), `auth` (JSON-объект, валидируется по `SourceAuthConfig`), `enabled`.
-`CompanyResponse`: `id, inn, ogrn, name, full_name, status, okved_main, okved_codes, region, region_code, city, address, website, website_domain, emails, phones, origins, source_id, industry_id, created_at, updated_at`.
-`IndustryResponse`: `id, parent_id, name, description, sort_order, children` (рекурсивно), `created_at, updated_at`.
-`IndustryCreateRequest` / `IndustryUpdateRequest`: `name` (1–255), `parent_id` (int | null), `description` (string | null), `sort_order` (int, по умолчанию 0).
-`CompanySearchParams`: `providers` (`checko` / `productcenter` / `proizvoditel_rf`, минимум 1), `okved_codes` (обязательны при выбранном Checko), `keywords` (обязательны при выбранных ProductCenter/Производитель.рф; передаются как есть, без автоматического маппинга по ОКВЭД), `regions` (список двухзначных кодов регионов; пусто — вся Россия; Checko делает отдельный запрос на каждый код ОКВЭД × регион), `active_only`.
+`CompanyResponse`: `id, inn, ogrn, name, full_name, status, okved_main, okved_codes, region, region_code, city, address, website, website_domain, emails, phones, origins, source_id, created_at, updated_at`.
+`IndustryResponse`: `id, parent_id, name, description, keywords, items_count, children` (рекурсивно), `created_at, updated_at`.
+`IndustryCreateRequest` / `IndustryUpdateRequest`: `name` (1–255), `parent_id` (int | null), `description` (string | null; пустая строка нормализуется в null), `keywords` (список строк; trim, пустые отбрасываются, дубликаты без учёта регистра удаляются).
+`ItemIndustriesUpdateRequest`: `industry_ids` (список int; дубликаты игнорируются; `[]` очищает ручной набор сфер).
+`CompanySearchParams`: `providers` (`checko` / `productcenter` / `proizvoditel_rf` / `google`, минимум 1), `okved_codes` (обязательны при выбранном Checko), `keywords` (обязательны при выбранных ProductCenter/Производитель.рф/Google; передаются как есть, без автоматического маппинга по ОКВЭД), `regions` (список двухзначных кодов регионов; пусто — вся Россия; Checko делает отдельный запрос на каждый код ОКВЭД × регион), `active_only`.
 
 Swagger UI: `/docs`, ReDoc: `/redoc`, OpenAPI: `/openapi.json`.
 
@@ -412,7 +427,7 @@ Swagger UI: `/docs`, ReDoc: `/redoc`, OpenAPI: `/openapi.json`.
 - Типы: `status`, `stage`, `progress`, `log`, `result`, `error`.
 - `progress` содержит `source_key` (когда есть), `pages_processed`, `items_found`, `errors_count`.
 - `stage`: `{"stage":"source","source_key":"chemport","status":"started|finished"}`.
-- Клиент → сервер: `{"action":"cancel"}`; сервер выставляет отмену в БД + Redis и отвечает `{"type":"command","run_id":...,"data":{"action":"cancel","status":"accepted"}}`.
+- Клиент → сервер: `{"action":"cancel"}`; для активной задачи сервер выставляет отмену в БД + Redis и отвечает `{"type":"command","run_id":...,"data":{"action":"cancel","status":"accepted"}}`; для завершённой — `status: "rejected"` без установки Redis-ключа.
 - При переподключении страница снова получает `snapshot` из БД; live-события, пропущенные до подключения, не воспроизводятся (логи/статистика доступны из snapshot и REST).
 
 ---
@@ -449,6 +464,10 @@ Swagger UI: `/docs`, ReDoc: `/redoc`, OpenAPI: `/openapi.json`.
 | `CHECKO_API_KEY` | пусто; API-ключ Checko из личного кабинета (нужен для поиска компаний и enrich) |
 | `CHECKO_BASE_URL` | `https://api.checko.ru/v2` |
 | `CHECKO_DAILY_LIMIT` | 100 (счётчик `checko:requests:YYYY-MM-DD` в Redis, TTL 2 суток) |
+| `GOOGLE_API_KEY` | пусто; API-ключ Google Custom Search JSON API |
+| `GOOGLE_CSE_CX` | пусто; ID Programmable Search Engine (`cx`) |
+| `GOOGLE_BASE_URL` | `https://www.googleapis.com/customsearch/v1` |
+| `GOOGLE_DAILY_LIMIT` | 100 (счётчик `google:requests:YYYY-MM-DD` в Redis, TTL 2 суток) |
 
 `.env` исключён из git; в репозитории есть `.env.example`.
 
@@ -567,21 +586,25 @@ uv run playwright install chromium   # один раз, при необходи�
 - фильтр и скоринг по словарю (приоритетные фразы, материал+продукция, boost);
 - дедупликация товаров;
 - `security` (пароли, JWT), шифрование сессий источников, cookies httpx;
-- конфиг источников (`auth`), схемы `SourceCreateRequest`/`SourceUpdateRequest`, `source_to_config`.
+- конфиг источников (`auth`), схемы `SourceCreateRequest`/`SourceUpdateRequest`, `source_to_config`;
+- классификатор сфер (`test_industry_classifier.py`): лемматизация, выбор самой глубокой сферы, отбрасывание предка при совпадении с потомком, несколько лидеров, выбор по числу совпадений, пустой результат;
+- Google Custom Search (`test_google_search.py`): запрос и фильтрация хостов, клиент (параметры запроса, дневной лимит в Redis, отсутствие ключей), парсинг карточки сайта, провайдер (повтор упавшего домена, пропуск уже обработанного).
 
 ### Интеграционные тесты API
 
-`tests/test_api_integration.py`, `tests/test_companies_integration.py` — FastAPI-приложение через `httpx.ASGITransport` с тестовой PostgreSQL:
+`tests/test_api_integration.py`, `tests/test_companies_integration.py`, `tests/test_google_search.py` — FastAPI-приложение через `httpx.ASGITransport` с тестовой PostgreSQL:
 
 - отдельная временная схема PostgreSQL (имя уникально на тест, создаётся из `Base.metadata`, удаляется `DROP SCHEMA ... CASCADE`; схема `public` и рабочие данные не затрагиваются);
 - зависимости `get_session`, `get_settings`, `get_redis`, `get_arq_pool` переопределяются; Redis и ARQ-очередь — фейки (без реального worker и Redis);
 - авторизация: `POST /auth/login` (200/401), `/auth/me`, доступ без токена/с неверным токеном → 401;
 - источники: `POST /sources` (201, дубликат `key` → 409, невалидный payload → 422), `GET /sources`, `GET /sources/{id}`, `PUT /sources/{id}`, `DELETE /sources/{id}` (204); удаление источника с существующими `pages`/`items` → 409 (защита истории);
 - настройки поиска: seed v1 при `GET /search-settings`, `PUT` создаёт новую активную версию, `GET /history` содержит все версии, `POST /{version}/restore` создаёт новую версию, `POST /preview` возвращает совпадение/скоринг, пустые правила → 422; все эндпоинты защищены JWT;
-- запуски: `POST /runs` (201, задача помещается в фейковый ARQ pool, в `params` сохраняются `search_config` и версия словаря), `GET /runs`, `GET /runs/{id}`, `POST /runs/{id}/cancel`;
-- компании: `POST /runs` с `kind=company_search` (очередь `run_company_search_job`), `CompanySearchService` с фейковым Checko (upsert и дедупликация по ИНН, `run_companies`, статистика, логи, ошибки → `failed`), клиент Checko (парсинг, параметры запроса, дневной лимит в Redis, отсутствие ключа), `GET /companies`, `POST /companies/{id}/enrich`, `POST /companies/{id}/source`;
-- каталоги ProductCenter и Производитель.рф (`tests/test_catalog_search.py`): нормализация ключевых слов из задачи, sitemap-поиск по транслитерированным slug, парсинг карточек (ИНН/ОГРН/сайт/контакты/город), объединение и дедупликация с Checko по ИНН/домену в одной задаче; валидация обязательности `okved_codes` для Checko и `keywords` для каталогов;
-- отрасли: тесты API дерева (`GET/POST/PUT/DELETE /industries`), вложенность нескольких уровней, запрет дублей имён у родителя, запрет циклов, запрет удаления узла с детьми/компаниями, привязка компании (`PUT /companies/{id}/industry`) и фильтр компаний по отрасли с потомками.
+- запуски: `POST /runs` (201, задача помещается в фейковый ARQ pool, в `params` сохраняются `search_config` и версия словаря), `GET /runs`, `GET /runs/{id}`, `POST /runs/{id}/cancel` (в т.ч. отмена завершённой задачи не выставляет Redis-ключ);
+- компании: `POST /runs` с `kind=company_search` (очередь `run_company_search_job`, в т.ч. провайдер `google`; валидация `keywords` для Google), `CompanySearchService` с фейковым Checko (upsert и дедупликация по ИНН, `run_companies`, статистика, логи, ошибки → `failed`), клиент Checko (парсинг, параметры запроса, дневной лимит в Redis, отсутствие ключа), `GET /companies`, `POST /companies/{id}/enrich`, `POST /companies/{id}/source`; дедупликация по названию для кириллицы (`find_by_name`);
+- каталоги ProductCenter и Производитель.рф (`tests/test_catalog_search.py`): нормализация ключевых слов из задачи, sitemap-поиск по транслитерированным slug, парсинг карточек (ИНН/ОГРН/сайт/контакты/город), объединение и дедупликация с Checko по ИНН/домену в одной задаче; валидация обязательности `okved_codes` для Checko и `keywords` для каталогов; реестр провайдеров `company_providers.py`;
+- сферы: тесты API дерева (`GET/POST/PUT/DELETE /industries`), вложенность нескольких уровней, сортировка по названию, запрет дублей имён у родителя, запрет циклов и самородительства, запрет удаления узла с детьми, `keywords` и `items_count` (с учётом подкатегорий), ручная привязка товаров (`PUT /items/{id}/industries`), фильтр товаров/запуска/экспорта по `industry_id` с потомками, каскадное удаление связей, пересчёт существующих товаров при изменении `keywords`/`parent_id` с сохранением ручных привязок;
+- экспорт: экранирование formula injection в CSV и XLSX, колонка «Сферы»;
+- настройки поиска: параллельные сохранения версий сериализуются и не создают несколько активных версий.
 
 ### Интеграционные тесты Pipeline
 
@@ -597,7 +620,7 @@ uv run playwright install chromium   # один раз, при необходи�
 
 ### Запуск проверок
 
-- `uv run pytest -q` — требует PostgreSQL из `.env` для интеграционных тестов; unit-тесты можно запустить отдельно `uv run pytest -q -m "not integration"`;
+- `uv run pytest -q` — требует PostgreSQL из `.env` для интеграционных тестов (всего 71 тест); unit-тесты можно запустить отдельно `uv run pytest -q -m "not integration"`;
 - `uv run ruff check .`;
 - `uv run mypy app` (strict-ish настройки, `ignore_missing_imports=true`).
 
@@ -620,12 +643,15 @@ E2E-тесты в браузере и CI пока вне текущего эта
 
 - **Два репозитория:** `parser-backend` и `parser-frontend`. Frontend — Vue 3 + Vite + TypeScript, Ant Design Vue 4, Pinia, TanStack Query, axios, нативный WebSocket; интегрирован с реальным backend и авторизацией JWT.
 - **Поиск переориентирован на алюминиевую продукцию СТД:** взвешенные `priority_phrases` (в т.ч. «алюминиевая лента АД31»), связка `material_terms` + `product_terms`, boost-термины (марки/покрытия/ГОСТ/отрасли); старые `terms`/`stop_words` сохранены как legacy.
-- **Экспорт товаров по фильтрам:** добавлен `GET /items/export` (run_id, source_id, q, csv/xlsx) для страницы «Товары» фронтенда.
+- **Экспорт товаров по фильтрам:** `GET /items/export` (run_id, source_id, q, industry_id, csv/xlsx) для страницы «Товары» и сфер; в выгрузке есть колонка «Сферы», строки с ведущими `=`, `+`, `-`, `@`, `\t`, `\r` экранируются апострофом.
+- **Сферы (отрасли):** дерево `industries` (`name`, `description`, `keywords`, `parent_id`; без `sort_order`), связь many-to-many `item_industries` с флагом `is_manual`, ручное назначение (`PUT /items/{id}/industries`, `items.industries_manual`) и автоклассификация по `keywords` (pymorphy3); пересчёт существующих товаров батчами по 500 с diff-обновлением связей и advisory-lock, запускается при создании/изменении/удалении сфер с ключевыми словами. Привязка компаний к сферам пока не реализована.
+- **Четвёртый провайдер компаний — Google Custom Search JSON API:** провайдер `google`, запросы `<слово> производитель`, лимит 100 запросов/сутки (Redis `google:requests:YYYY-MM-DD`), парсинг сайтов из выдачи; провайдеры вынесены в реестр `company_providers.py`, общие парсеры карточек — `site_parsing.py`.
+- **Надёжность/безопасность:** advisory-lock для версий `search_settings` и пересчёта сфер, отмена завершённых задач отклоняется без установки Redis-ключа, экспорт защищён от formula injection, дедупликация компаний по названию учитывает ICU-коллацию для кириллицы.
 - **Скоринг — взвешенные баллы, не процент:** фронтенд отображает `score` как баллы (`Скоринг, б.`).
 - **Настройки поиска (глобальные + per-run):** добавлена таблица `search_settings` (версии, активная версия, автор, комментарий), API `GET/PUT /search-settings`, `/history`, `/{version}/restore`, `/preview`; `POST /runs` принимает `search_config` (снимок для конкретного запуска), глобальный снимок также сохраняется в `crawl_runs.params["search_config"]`; воркер использует снимок.
 - **Только админ:** все `/search-settings` защищены JWT (`get_current_user`), ролей пока нет.
 - **История версий:** да, лёгкая (снимки конфига с версией/автором/комментарием и восстановлением), без сложного diff.
-- **Ветка:** `dev`; коммиты только локально, push — только по отдельной команде.
+- **Ветка:** `feature/parser-mvp`; push — только по явной команде пользователя.
 - **PostgreSQL сразу**, не SQLite: PostgreSQL 18 в Docker, но из-за задержки с WSL2 тестировали на временном локальном кластере PostgreSQL 18 на порту 5433.
 - **Redis + ARQ сразу:** обосновано необходимостью сохранять запуски при перезапуске API и масштабировать воркеры; Redis не хранит постоянные данные.
 - **Docker пока только для БД/Redis**, backend и worker локально; один-кнопочный запуск всего через Docker — позже.
@@ -640,14 +666,15 @@ E2E-тесты в браузере и CI пока вне текущего эта
 - **Баг generic-экстрактора:** при наличии `meta description` описание игнорировало видимый текст, из-за чего ключевые слова в теле страницы не находились. Исправлено: meta/og description + видимый текст до 5000 символов; добавлен тест.
 - Текущая проверка качества поиска: для алюминиевых источников нужны селекторы карточек товаров; для компаний по ОКВЭД 23.20 уже работают каталоги ProductCenter/Производитель.рф (15 компаний в задаче #16) и Checko после добавления `CHECKO_API_KEY`. Карточка задачи во frontend показывает результаты без раздела логов.
 
-### Текущее состояние на 24.12.2026
+### Текущее состояние на 25.12.2026
 
 - Backend и SPA-админка `parser-frontend` (Vue 3 + Vite) реализованы и интегрированы; frontend использует реальные JWT-авторизацию, REST API, WebSocket и экспорт.
 - Локально запущены PostgreSQL 18 (:5433), Redis (:6379), uvicorn API (:8000) и ARQ worker; health/ready — ok.
-- Применены миграции `0003_search_settings` и `0004_companies`; источники управляются через UI (CRUD), добавлены алюминиевые источники (Метапром, КУМЗ, РУСАЛ, Металлсервис, РЕАЛИТ, Алюмет).
-- Поиск компаний (`kind=company_search`) объединяет Checko API (по ОКВЭД, лимит 100 запросов/сутки), ProductCenter и Производитель.рф (sitemap + карточки по ключевым словам). Задача #16 по ОКВЭД 23.20 собрала 15 уникальных компаний из двух каталогов (6 ProductCenter + 11 Производитель.рф, 2 пересечения склеены по ИНН); Checko ожидает `CHECKO_API_KEY` (ошибка провайдера логируется, остальные провайдеры продолжают работу).
+- Применены миграции `0001`–`0006` (`0005_industries`, `0006_industry_manual_flags`); источники управляются через UI (CRUD), добавлены алюминиевые источники (Метапром, КУМЗ, РУСАЛ, Металлсервис, РЕАЛИТ, Алюмет).
+- Реализованы сферы (отрасли): дерево, `keywords`, автоклассификация товаров при парсинге и пересчёт существующих товаров, ручная привязка в карточке товара, фильтр товаров/экспорта по сфере с подкатегориями, колонка «Сферы» в экспорте. В локальной БД сфера «алюминий» после пересчёта содержит 50 товаров.
+- Поиск компаний (`kind=company_search`) поддерживает четырёх провайдеров: Checko API (по ОКВЭД и регионам, лимит 100 запросов/сутки), ProductCenter и Производитель.рф (sitemap + карточки по ключевым словам), Google Custom Search JSON API (по ключевым словам, лимит 100 запросов/сутки; для работы нужны `GOOGLE_API_KEY` и `GOOGLE_CSE_CX`). Ошибка одного провайдера логируется и не останавливает остальных.
 - Контакты и сайт компании догружаются из Checko по кнопке (`/company`, 1 запрос), из сайта компании создаётся источник парсера; карточка задачи показывает «Компании»/«Товары задачи» без раздела логов (логи остаются в API/БД).
-- `ruff`, `mypy`, `pytest` проходят: **55 тестов** (37 unit + 18 интеграционных: API на тестовой схеме PostgreSQL, Pipeline на локальном HTTP-стенде, компании/Checko/каталоги).
+- `ruff`, `mypy`, `pytest` проходят: **71 тест** (unit + интеграционные: API на тестовой схеме PostgreSQL, Pipeline на локальном HTTP-стенде, компании/Checko/каталоги/Google, сферы, экспорт, конкурентные операции).
 
 ---
 
@@ -656,6 +683,7 @@ E2E-тесты в браузере и CI пока вне текущего эта
 1. **Инфраструктура:** перезагрузить Windows, запустить Docker Desktop, поднять `docker compose up -d`, применить миграции, прогнать end-to-end на контейнерных PostgreSQL/Redis; скрипт/кнопка запуска.
 2. **Frontend (`parser-frontend`):** реализован на Vue 3 + Vite + TypeScript (Ant Design Vue 4, Pinia, TanStack Query, axios, WebSocket); работает с реальным backend.
 3. **Качество парсинга:** адаптеры/селекторы под конкретные сайты, расширение/актуализация списка источников под алюминиевую тематику, улучшение дедупликации и классификации «товар vs новость», тесты на реальных HTML-страницах.
+3a. **Сферы:** привязка компаний к сферам и фильтр `/companies?industry_id=`, вынос пересчёта сфер в фоновую задачу, при необходимости — поиск через Яндекс.
 4. **Планировщик:** запуск по расписанию (ARQ cron/APScheduler) без изменения API/парсера.
 5. **RAG:** embeddings, векторный индекс, генерация карточек товаров через LLM, валидация и ссылки на источник.
 6. **Битрикс24:** REST webhook, создание лидов/контактов/компаний, поля товара, сегменты, черновики рассылки.
@@ -675,3 +703,7 @@ E2E-тесты в браузере и CI пока вне текущего эта
 - Секреты по умолчанию (`admin/admin`, dev JWT, пароль БД `1`) не предназначены для продакшена.
 - E2E-тесты в реальном браузере и CI пока не автоматизированы; интеграционные тесты API/Pipeline требуют доступного PostgreSQL (используется отдельная временная схема) и не запускают реальный ARQ/Redis.
 - События WebSocket не буферизуются для переподключившихся клиентов: доступны snapshot и REST-логи; live-события, пропущенные до подключения, не воспроизводятся.
+- Привязка компаний к сферам и фильтр компаний по сфере не реализованы (сферы связаны только с товарами через `item_industries`).
+- Пересчёт сфер по существующим товарам выполняется синхронно в HTTP-запросе батчами по 500 с advisory-lock; на очень больших объёмах товаров его стоит вынести в фоновую ARQ-задачу.
+- Google-провайдер требует `GOOGLE_API_KEY` и `GOOGLE_CSE_CX` и расходует общий лимит 100 запросов/сутки; поиск через Яндекс не реализован.
+- Проверка `find_by_name`/поиск по сферам опираются на ICU-коллацию `und-x-icu` (доступна в PostgreSQL); на другой СУБД потребуется адаптация.

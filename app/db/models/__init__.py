@@ -1,6 +1,7 @@
 from app.db.models.company import Company
 from app.db.models.industry import Industry, ItemIndustry
 from app.db.models.item import Item
+from app.db.models.mailing import Mailing, MailingItem, MailingLog, MailingRecipient
 from app.db.models.page import Page
 from app.db.models.run import CrawlRun
 from app.db.models.run_company import RunCompany
@@ -20,6 +21,10 @@ __all__ = [
     "Company",
     "Industry",
     "ItemIndustry",
+    "Mailing",
+    "MailingRecipient",
+    "MailingItem",
+    "MailingLog",
     "Page",
     "Item",
     "RunLog",

@@ -1161,3 +1161,223 @@ async def test_search_settings_concurrent_saves_are_serialized(api_env: ApiEnv) 
     body = history.json()
     assert body["total"] == 3
     assert sum(1 for item in body["items"] if item["is_active"]) == 1
+
+
+async def test_mailings_mock_send_draft_validation_and_history(api_env: ApiEnv) -> None:
+    env = api_env
+    assert (await env.client.get(f"{API}/mailings")).status_code == 401
+    assert (await env.client.get(f"{API}/mailings/recipients")).status_code == 401
+    headers = await auth_headers(env)
+
+    recipients_resp = await env.client.get(f"{API}/mailings/recipients", headers=headers)
+    assert recipients_resp.status_code == 200
+    contacts = recipients_resp.json()
+    assert len(contacts) == 3
+    assert {contact["email"] for contact in contacts} == {
+        "ivan.petrov@example.ru",
+        "maria.smirnova@example.ru",
+        "alexey.ivanov@example.ru",
+    }
+    assert all(contact["bitrix_id"] and contact["name"] for contact in contacts)
+
+    async with env.db.session_factory() as session:
+        source = Source(
+            key="mailing_site",
+            name="Сайт",
+            base_url="https://mailing.example/",
+            start_urls=["https://mailing.example/"],
+            mode="http",
+            obey_robots=True,
+            include_patterns=[],
+            exclude_patterns=[],
+            product_link_patterns=[],
+            selectors={},
+            auth={},
+            enabled=True,
+        )
+        run = CrawlRun(status="completed", trigger="manual", params={})
+        session.add_all([source, run])
+        await session.flush()
+        item = Item(
+            run_id=run.id,
+            source_id=source.id,
+            url="https://mailing.example/product/1",
+            name="Алюминиевая лента",
+            article="ART-1",
+            emails=[],
+            phones=[],
+            characteristics={"Толщина": "0.5"},
+            keywords=[],
+            score=5.0,
+        )
+        session.add(item)
+        await session.commit()
+        item_id = item.id
+
+    created = await env.client.post(
+        f"{API}/mailings",
+        headers=headers,
+        json={
+            "title": "КП для клиентов",
+            "subject": "Алюминиевая лента",
+            "body": "Здравствуйте! Предлагаем ленту.",
+            "recipient_ids": [1, 2],
+            "item_ids": [item_id],
+            "action": "send",
+        },
+    )
+    assert created.status_code == 201, created.text
+    body = created.json()
+    mailing_id = body["id"]
+    assert body["status"] == "completed"
+    assert body["created_by"] == "admin"
+    assert body["recipients_count"] == 2
+    assert body["sent_count"] == 2
+    assert body["items_count"] == 1
+    assert body["started_at"] and body["finished_at"]
+    assert [recipient["email"] for recipient in body["recipients"]] == [
+        "ivan.petrov@example.ru",
+        "maria.smirnova@example.ru",
+    ]
+    assert all(recipient["status"] == "sent" for recipient in body["recipients"])
+    assert all(recipient["sent_at"] for recipient in body["recipients"])
+    assert body["items"][0]["item_id"] == item_id
+    assert body["items"][0]["name"] == "Алюминиевая лента"
+    assert body["items"][0]["article"] == "ART-1"
+    assert body["items"][0]["characteristics"] == {"Толщина": "0.5"}
+    assert any("Имитация отправки (mock)" in log["message"] for log in body["logs"])
+
+    listed = await env.client.get(f"{API}/mailings", headers=headers)
+    assert listed.status_code == 200
+    listed_body = listed.json()
+    assert listed_body["total"] == 1
+    assert listed_body["items"][0]["id"] == mailing_id
+    assert listed_body["items"][0]["items_count"] == 1
+
+    detail = await env.client.get(f"{API}/mailings/{mailing_id}", headers=headers)
+    assert detail.status_code == 200
+    assert detail.json()["subject"] == "Алюминиевая лента"
+
+    missing_title = await env.client.post(
+        f"{API}/mailings",
+        headers=headers,
+        json={"subject": "Тема", "recipient_ids": [1], "action": "send"},
+    )
+    assert missing_title.status_code == 422
+    missing_subject = await env.client.post(
+        f"{API}/mailings",
+        headers=headers,
+        json={"title": "Название", "recipient_ids": [1], "action": "send"},
+    )
+    assert missing_subject.status_code == 422
+    no_recipients = await env.client.post(
+        f"{API}/mailings",
+        headers=headers,
+        json={"title": "Название", "subject": "Тема", "action": "send"},
+    )
+    assert no_recipients.status_code == 422
+    unknown_recipient = await env.client.post(
+        f"{API}/mailings",
+        headers=headers,
+        json={
+            "title": "Название",
+            "subject": "Тема",
+            "recipient_ids": [999],
+            "action": "send",
+        },
+    )
+    assert unknown_recipient.status_code == 422
+    unknown_item = await env.client.post(
+        f"{API}/mailings",
+        headers=headers,
+        json={
+            "title": "Название",
+            "subject": "Тема",
+            "recipient_ids": [1],
+            "item_ids": [999999],
+            "action": "send",
+        },
+    )
+    assert unknown_item.status_code == 422
+
+    draft = await env.client.post(
+        f"{API}/mailings",
+        headers=headers,
+        json={
+            "title": "Черновик",
+            "subject": "Тема черновика",
+            "action": "draft",
+        },
+    )
+    assert draft.status_code == 201, draft.text
+    draft_body = draft.json()
+    draft_id = draft_body["id"]
+    assert draft_body["status"] == "draft"
+    assert draft_body["recipients_count"] == 0
+    assert draft_body["sent_count"] == 0
+    assert draft_body["recipients"] == []
+
+    edited = await env.client.put(
+        f"{API}/mailings/{draft_id}",
+        headers=headers,
+        json={
+            "title": "Черновик",
+            "subject": "Тема черновика",
+            "body": "Текст",
+            "recipient_ids": [3],
+            "item_ids": [item_id],
+            "action": "draft",
+        },
+    )
+    assert edited.status_code == 200, edited.text
+    assert edited.json()["status"] == "draft"
+    assert edited.json()["recipients"][0]["status"] == "pending"
+    assert edited.json()["recipients_count"] == 1
+
+    sent_draft = await env.client.put(
+        f"{API}/mailings/{draft_id}",
+        headers=headers,
+        json={
+            "title": "Черновик",
+            "subject": "Тема черновика",
+            "body": "Текст",
+            "recipient_ids": [3],
+            "item_ids": [item_id],
+            "action": "send",
+        },
+    )
+    assert sent_draft.status_code == 200, sent_draft.text
+    assert sent_draft.json()["status"] == "completed"
+    assert sent_draft.json()["sent_count"] == 1
+    assert sent_draft.json()["recipients"][0]["status"] == "sent"
+
+    edit_completed = await env.client.put(
+        f"{API}/mailings/{draft_id}",
+        headers=headers,
+        json={
+            "title": "Нельзя",
+            "subject": "Нельзя",
+            "recipient_ids": [1],
+            "action": "send",
+        },
+    )
+    assert edit_completed.status_code == 409
+    delete_completed = await env.client.delete(
+        f"{API}/mailings/{draft_id}", headers=headers
+    )
+    assert delete_completed.status_code == 409
+
+    another_draft = await env.client.post(
+        f"{API}/mailings",
+        headers=headers,
+        json={"title": "Удалить", "subject": "Тема", "action": "draft"},
+    )
+    assert another_draft.status_code == 201
+    delete_draft = await env.client.delete(
+        f"{API}/mailings/{another_draft.json()['id']}", headers=headers
+    )
+    assert delete_draft.status_code == 204
+    assert (
+        await env.client.get(f"{API}/mailings/{another_draft.json()['id']}", headers=headers)
+    ).status_code == 404
+    assert (await env.client.delete(f"{API}/mailings/999999", headers=headers)).status_code == 404

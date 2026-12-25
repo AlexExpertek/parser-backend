@@ -18,7 +18,6 @@ class MailingCreateRequest(BaseModel):
     title: str = Field(min_length=1, max_length=255)
     subject: str = Field(min_length=1, max_length=500)
     body: str | None = None
-    content_type: Literal["products", "companies"] = "products"
     recipient_ids: list[int] = Field(default_factory=list)
     item_ids: list[int] = Field(default_factory=list)
     company_ids: list[int] = Field(default_factory=list)
@@ -103,7 +102,6 @@ class MailingResponse(BaseModel):
     title: str
     subject: str
     body: str | None = None
-    content_type: str = "products"
     status: str
     created_by: str | None = None
     created_at: datetime

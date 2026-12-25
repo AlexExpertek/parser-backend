@@ -36,7 +36,7 @@ class MailingsRepository:
         offset: int = 0,
         q: str | None = None,
         status: str | None = None,
-        content_type: str | None = None,
+        content: str | None = None,
         created_by: str | None = None,
         date_from: date | None = None,
         date_to: date | None = None,
@@ -53,8 +53,13 @@ class MailingsRepository:
             )
         if status:
             conditions.append(Mailing.status == status)
-        if content_type:
-            conditions.append(Mailing.content_type == content_type)
+        if content == "products":
+            conditions.append(Mailing.items.any())
+        elif content == "companies":
+            conditions.append(Mailing.companies.any())
+        elif content == "both":
+            conditions.append(Mailing.items.any())
+            conditions.append(Mailing.companies.any())
         if created_by:
             conditions.append(Mailing.created_by == created_by)
         if date_from is not None:

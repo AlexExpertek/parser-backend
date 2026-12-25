@@ -45,7 +45,7 @@ class MailingService:
         offset: int = 0,
         q: str | None = None,
         status: str | None = None,
-        content_type: str | None = None,
+        content: str | None = None,
         created_by: str | None = None,
         date_from: date | None = None,
         date_to: date | None = None,
@@ -57,7 +57,7 @@ class MailingService:
             offset=offset,
             q=q,
             status=status,
-            content_type=content_type,
+            content=content,
             created_by=created_by,
             date_from=date_from,
             date_to=date_to,
@@ -73,21 +73,12 @@ class MailingService:
 
     async def create(self, payload: MailingCreateRequest, username: str) -> Mailing:
         recipients_rows = self._build_recipients(payload.recipient_ids)
-        items_rows = (
-            await self._build_items(payload.item_ids)
-            if payload.content_type == "products"
-            else []
-        )
-        company_rows = (
-            await self._build_companies(payload.company_ids)
-            if payload.content_type == "companies"
-            else []
-        )
+        items_rows = await self._build_items(payload.item_ids)
+        company_rows = await self._build_companies(payload.company_ids)
         mailing = Mailing(
             title=payload.title,
             subject=payload.subject,
             body=payload.body,
-            content_type=payload.content_type,
             status="draft",
             created_by=username,
             recipients_count=len(recipients_rows),
@@ -128,20 +119,11 @@ class MailingService:
                 "Редактировать и отправлять можно только черновик рассылки"
             )
         recipients_rows = self._build_recipients(payload.recipient_ids)
-        items_rows = (
-            await self._build_items(payload.item_ids)
-            if payload.content_type == "products"
-            else []
-        )
-        company_rows = (
-            await self._build_companies(payload.company_ids)
-            if payload.content_type == "companies"
-            else []
-        )
+        items_rows = await self._build_items(payload.item_ids)
+        company_rows = await self._build_companies(payload.company_ids)
         mailing.title = payload.title
         mailing.subject = payload.subject
         mailing.body = payload.body
-        mailing.content_type = payload.content_type
         mailing.created_by = mailing.created_by or username
         mailing.recipients.clear()
         mailing.recipients.extend(recipients_rows)

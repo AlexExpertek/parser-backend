@@ -1400,28 +1400,59 @@ async def test_mailing_with_companies_content(api_env: ApiEnv) -> None:
             phones=["+74951234567"],
             origins=[{"provider": "manual"}],
         )
-        session.add(company)
+        source = Source(
+            key="mailing_both_site",
+            name="Сайт",
+            base_url="https://both.example/",
+            start_urls=["https://both.example/"],
+            mode="http",
+            obey_robots=True,
+            include_patterns=[],
+            exclude_patterns=[],
+            product_link_patterns=[],
+            selectors={},
+            auth={},
+            enabled=True,
+        )
+        run = CrawlRun(status="completed", trigger="manual", params={})
+        session.add_all([company, source, run])
+        await session.flush()
+        item = Item(
+            run_id=run.id,
+            source_id=source.id,
+            url="https://both.example/product/1",
+            name="Алюминиевая лента",
+            article="ART-1",
+            emails=[],
+            phones=[],
+            characteristics={},
+            keywords=[],
+            score=5.0,
+        )
+        session.add(item)
         await session.commit()
         company_id = company.id
+        item_id = item.id
 
     created = await env.client.post(
         f"{API}/mailings",
         headers=headers,
         json={
-            "title": "Рассылка по компаниям",
+            "title": "Рассылка по компаниям и товарам",
             "subject": "Предложение для компаний",
-            "content_type": "companies",
             "recipient_ids": [1],
             "company_ids": [company_id],
+            "item_ids": [item_id],
             "action": "send",
         },
     )
     assert created.status_code == 201, created.text
     body = created.json()
-    assert body["content_type"] == "companies"
     assert body["companies_count"] == 1
-    assert body["items_count"] == 0
-    assert body["items"] == []
+    assert body["items_count"] == 1
+    assert len(body["items"]) == 1
+    assert body["items"][0]["item_id"] == item_id
+    assert body["items"][0]["name"] == "Алюминиевая лента"
     assert len(body["companies"]) == 1
     snapshot = body["companies"][0]
     assert snapshot["company_id"] == company_id
@@ -1437,9 +1468,8 @@ async def test_mailing_with_companies_content(api_env: ApiEnv) -> None:
     listed = await env.client.get(f"{API}/mailings", headers=headers)
     assert listed.status_code == 200
     row = next(item for item in listed.json()["items"] if item["id"] == body["id"])
-    assert row["content_type"] == "companies"
     assert row["companies_count"] == 1
-    assert row["items_count"] == 0
+    assert row["items_count"] == 1
 
     unknown_company = await env.client.post(
         f"{API}/mailings",
@@ -1447,7 +1477,6 @@ async def test_mailing_with_companies_content(api_env: ApiEnv) -> None:
         json={
             "title": "Ошибка",
             "subject": "Тема",
-            "content_type": "companies",
             "recipient_ids": [1],
             "company_ids": [999999],
             "action": "send",
@@ -1461,7 +1490,6 @@ async def test_mailing_with_companies_content(api_env: ApiEnv) -> None:
         json={
             "title": "Черновик по компаниям",
             "subject": "Тема",
-            "content_type": "companies",
             "company_ids": [company_id],
             "action": "draft",
         },
@@ -1483,9 +1511,38 @@ async def test_mailings_filters_sorting_search_and_stats(api_env: ApiEnv) -> Non
             phones=[],
             origins=[],
         )
-        session.add(company)
+        source = Source(
+            key="mailing_filter_site",
+            name="Сайт",
+            base_url="https://filter.example/",
+            start_urls=["https://filter.example/"],
+            mode="http",
+            obey_robots=True,
+            include_patterns=[],
+            exclude_patterns=[],
+            product_link_patterns=[],
+            selectors={},
+            auth={},
+            enabled=True,
+        )
+        run = CrawlRun(status="completed", trigger="manual", params={})
+        session.add_all([company, source, run])
+        await session.flush()
+        item = Item(
+            run_id=run.id,
+            source_id=source.id,
+            url="https://filter.example/product/1",
+            name="Лента для фильтра",
+            emails=[],
+            phones=[],
+            characteristics={},
+            keywords=[],
+            score=5.0,
+        )
+        session.add(item)
         await session.commit()
         company_id = company.id
+        item_id = item.id
 
     draft = await env.client.post(
         f"{API}/mailings",
@@ -1500,6 +1557,7 @@ async def test_mailings_filters_sorting_search_and_stats(api_env: ApiEnv) -> Non
             "title": "Бета лента",
             "subject": "Лента",
             "recipient_ids": [1],
+            "item_ids": [item_id],
             "action": "send",
         },
     )
@@ -1510,7 +1568,6 @@ async def test_mailings_filters_sorting_search_and_stats(api_env: ApiEnv) -> Non
         json={
             "title": "Гамма трубы",
             "subject": "Трубы",
-            "content_type": "companies",
             "recipient_ids": [1],
             "company_ids": [company_id],
             "action": "send",
@@ -1537,11 +1594,23 @@ async def test_mailings_filters_sorting_search_and_stats(api_env: ApiEnv) -> Non
         company_mailing_id,
     }
 
-    by_content = await env.client.get(
-        f"{API}/mailings", headers=headers, params={"content_type": "companies"}
+    by_company_content = await env.client.get(
+        f"{API}/mailings", headers=headers, params={"content": "companies"}
     )
-    assert by_content.status_code == 200
-    assert [item["id"] for item in by_content.json()["items"]] == [company_mailing_id]
+    assert by_company_content.status_code == 200
+    assert [item["id"] for item in by_company_content.json()["items"]] == [company_mailing_id]
+
+    by_product_content = await env.client.get(
+        f"{API}/mailings", headers=headers, params={"content": "products"}
+    )
+    assert by_product_content.status_code == 200
+    assert [item["id"] for item in by_product_content.json()["items"]] == [sent_id]
+
+    by_both_content = await env.client.get(
+        f"{API}/mailings", headers=headers, params={"content": "both"}
+    )
+    assert by_both_content.status_code == 200
+    assert by_both_content.json()["total"] == 0
 
     by_title_asc = await env.client.get(
         f"{API}/mailings",

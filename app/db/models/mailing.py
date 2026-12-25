@@ -16,9 +16,6 @@ class Mailing(Base):
     title: Mapped[str] = mapped_column(String(255), nullable=False)
     subject: Mapped[str] = mapped_column(String(500), nullable=False)
     body: Mapped[str | None] = mapped_column(Text, nullable=True)
-    content_type: Mapped[str] = mapped_column(
-        String(20), default="products", server_default=text("'products'"), nullable=False
-    )
     status: Mapped[str] = mapped_column(String(20), default="draft", index=True, nullable=False)
     created_by: Mapped[str | None] = mapped_column(String(100), nullable=True)
     created_at: Mapped[datetime] = mapped_column(

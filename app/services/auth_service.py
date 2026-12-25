@@ -28,7 +28,7 @@ class AuthService:
         return create_access_token(user.username, settings)
 
 
-async def bootstrap_admin(
+async def bootstrap_users(
     session_factory: Callable[..., AsyncSession],
     settings: Settings,
 ) -> None:
@@ -39,4 +39,15 @@ async def bootstrap_admin(
             await repo.create(
                 settings.admin_username,
                 hash_password(settings.admin_password),
+                role="admin",
             )
+        existing_superadmin = await repo.get_by_username(settings.superadmin_username)
+        if existing_superadmin is None:
+            await repo.create(
+                settings.superadmin_username,
+                hash_password(settings.superadmin_password),
+                role="superadmin",
+            )
+        elif existing_superadmin.role != "superadmin":
+            existing_superadmin.role = "superadmin"
+            await session.commit()

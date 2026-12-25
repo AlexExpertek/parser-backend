@@ -22,6 +22,8 @@ class Settings(BaseSettings):
     session_default_ttl_minutes: int = 1440
     admin_username: str = "admin"
     admin_password: str = "admin"
+    superadmin_username: str = "superadmin"
+    superadmin_password: str = "0757"
 
     sources_config_path: Path = Path("config/sources.yaml")
     keywords_config_path: Path = Path("config/keywords.yaml")

@@ -16,6 +16,9 @@ class Mailing(Base):
     title: Mapped[str] = mapped_column(String(255), nullable=False)
     subject: Mapped[str] = mapped_column(String(500), nullable=False)
     body: Mapped[str | None] = mapped_column(Text, nullable=True)
+    content_type: Mapped[str] = mapped_column(
+        String(20), default="products", server_default=text("'products'"), nullable=False
+    )
     status: Mapped[str] = mapped_column(String(20), default="draft", index=True, nullable=False)
     created_by: Mapped[str | None] = mapped_column(String(100), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
@@ -41,6 +44,11 @@ class Mailing(Base):
         cascade="all, delete-orphan",
         order_by="MailingItem.position, MailingItem.id",
     )
+    companies: Mapped[list["MailingCompany"]] = relationship(
+        back_populates="mailing",
+        cascade="all, delete-orphan",
+        order_by="MailingCompany.position, MailingCompany.id",
+    )
     logs: Mapped[list["MailingLog"]] = relationship(
         back_populates="mailing",
         cascade="all, delete-orphan",
@@ -50,6 +58,10 @@ class Mailing(Base):
     @property
     def items_count(self) -> int:
         return len(self.items)
+
+    @property
+    def companies_count(self) -> int:
+        return len(self.companies)
 
 
 class MailingRecipient(Base):
@@ -95,6 +107,34 @@ class MailingItem(Base):
     )
 
     mailing: Mapped["Mailing"] = relationship(back_populates="items")
+
+
+class MailingCompany(Base):
+    __tablename__ = "mailing_companies"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    mailing_id: Mapped[int] = mapped_column(
+        ForeignKey("mailings.id", ondelete="CASCADE"), index=True, nullable=False
+    )
+    company_id: Mapped[int | None] = mapped_column(
+        ForeignKey("companies.id", ondelete="SET NULL"), index=True, nullable=True
+    )
+    position: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    name: Mapped[str] = mapped_column(String(500), nullable=False)
+    inn: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    website: Mapped[str | None] = mapped_column(Text, nullable=True)
+    region: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    emails: Mapped[list[str]] = mapped_column(
+        JSONB, default=list, server_default=text("'[]'::jsonb"), nullable=False
+    )
+    phones: Mapped[list[str]] = mapped_column(
+        JSONB, default=list, server_default=text("'[]'::jsonb"), nullable=False
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, nullable=False
+    )
+
+    mailing: Mapped["Mailing"] = relationship(back_populates="companies")
 
 
 class MailingLog(Base):

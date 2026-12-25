@@ -1,3 +1,6 @@
+from datetime import date
+from typing import Literal
+
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -35,14 +38,36 @@ async def list_bitrix_recipients(
 async def list_mailings(
     limit: int = Query(20, ge=1, le=100),
     offset: int = Query(0, ge=0),
+    q: str | None = Query(None),
     status_filter: str | None = Query(None, alias="status"),
+    content_type: Literal["products", "companies"] | None = Query(None),
+    created_by: str | None = Query(None),
+    date_from: date | None = Query(None),
+    date_to: date | None = Query(None),
+    sort_by: Literal[
+        "created_at",
+        "id",
+        "title",
+        "status",
+        "created_by",
+        "sent_count",
+        "recipients_count",
+    ] = Query("created_at"),
+    sort_order: Literal["asc", "desc"] = Query("desc"),
     session: AsyncSession = Depends(get_session),
     _: User = Depends(get_current_user),
 ) -> MailingListResponse:
     items, total = await MailingService(session).list_mailings(
         limit=limit,
         offset=offset,
+        q=q,
         status=status_filter,
+        content_type=content_type,
+        created_by=created_by,
+        date_from=date_from,
+        date_to=date_to,
+        sort_by=sort_by,
+        sort_order=sort_order,
     )
     return MailingListResponse(
         items=[MailingResponse.model_validate(item) for item in items],

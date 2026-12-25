@@ -18,8 +18,10 @@ class MailingCreateRequest(BaseModel):
     title: str = Field(min_length=1, max_length=255)
     subject: str = Field(min_length=1, max_length=500)
     body: str | None = None
+    content_type: Literal["products", "companies"] = "products"
     recipient_ids: list[int] = Field(default_factory=list)
     item_ids: list[int] = Field(default_factory=list)
+    company_ids: list[int] = Field(default_factory=list)
     action: Literal["send", "draft"] = "send"
 
     @field_validator("body")
@@ -30,7 +32,7 @@ class MailingCreateRequest(BaseModel):
         cleaned = value.strip()
         return cleaned or None
 
-    @field_validator("recipient_ids", "item_ids")
+    @field_validator("recipient_ids", "item_ids", "company_ids")
     @classmethod
     def clean_ids(cls, values: list[int]) -> list[int]:
         result: list[int] = []
@@ -71,6 +73,20 @@ class MailingItemResponse(BaseModel):
     characteristics: dict[str, Any] = Field(default_factory=dict)
 
 
+class MailingCompanyResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    company_id: int | None = None
+    position: int
+    name: str
+    inn: str | None = None
+    website: str | None = None
+    region: str | None = None
+    emails: list[str] = Field(default_factory=list)
+    phones: list[str] = Field(default_factory=list)
+
+
 class MailingLogResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
@@ -87,6 +103,7 @@ class MailingResponse(BaseModel):
     title: str
     subject: str
     body: str | None = None
+    content_type: str = "products"
     status: str
     created_by: str | None = None
     created_at: datetime
@@ -98,11 +115,13 @@ class MailingResponse(BaseModel):
     error_count: int = 0
     error_message: str | None = None
     items_count: int = 0
+    companies_count: int = 0
 
 
 class MailingDetailResponse(MailingResponse):
     recipients: list[MailingRecipientResponse] = Field(default_factory=list)
     items: list[MailingItemResponse] = Field(default_factory=list)
+    companies: list[MailingCompanyResponse] = Field(default_factory=list)
     logs: list[MailingLogResponse] = Field(default_factory=list)
 
 

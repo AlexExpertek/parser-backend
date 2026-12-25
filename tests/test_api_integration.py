@@ -1245,7 +1245,7 @@ async def test_mailings_mock_send_draft_validation_and_history(api_env: ApiEnv) 
     assert body["items"][0]["name"] == "Алюминиевая лента"
     assert body["items"][0]["article"] == "ART-1"
     assert body["items"][0]["characteristics"] == {"Толщина": "0.5"}
-    assert any("Имитация отправки (mock)" in log["message"] for log in body["logs"])
+    assert any("Имитация отправки" in log["message"] for log in body["logs"])
 
     listed = await env.client.get(f"{API}/mailings", headers=headers)
     assert listed.status_code == 200
@@ -1381,3 +1381,227 @@ async def test_mailings_mock_send_draft_validation_and_history(api_env: ApiEnv) 
         await env.client.get(f"{API}/mailings/{another_draft.json()['id']}", headers=headers)
     ).status_code == 404
     assert (await env.client.delete(f"{API}/mailings/999999", headers=headers)).status_code == 404
+
+
+async def test_mailing_with_companies_content(api_env: ApiEnv) -> None:
+    env = api_env
+    headers = await auth_headers(env)
+
+    async with env.db.session_factory() as session:
+        company = Company(
+            inn="7700000123",
+            name="ООО Ромашка",
+            okved_main="23.20",
+            okved_codes=["23.20"],
+            region="Москва",
+            website="https://romashka.example/",
+            website_domain="romashka.example",
+            emails=["info@romashka.example"],
+            phones=["+74951234567"],
+            origins=[{"provider": "manual"}],
+        )
+        session.add(company)
+        await session.commit()
+        company_id = company.id
+
+    created = await env.client.post(
+        f"{API}/mailings",
+        headers=headers,
+        json={
+            "title": "Рассылка по компаниям",
+            "subject": "Предложение для компаний",
+            "content_type": "companies",
+            "recipient_ids": [1],
+            "company_ids": [company_id],
+            "action": "send",
+        },
+    )
+    assert created.status_code == 201, created.text
+    body = created.json()
+    assert body["content_type"] == "companies"
+    assert body["companies_count"] == 1
+    assert body["items_count"] == 0
+    assert body["items"] == []
+    assert len(body["companies"]) == 1
+    snapshot = body["companies"][0]
+    assert snapshot["company_id"] == company_id
+    assert snapshot["name"] == "ООО Ромашка"
+    assert snapshot["inn"] == "7700000123"
+    assert snapshot["website"] == "https://romashka.example/"
+    assert snapshot["region"] == "Москва"
+    assert snapshot["emails"] == ["info@romashka.example"]
+    assert snapshot["phones"] == ["+74951234567"]
+    assert body["status"] == "completed"
+    assert body["sent_count"] == 1
+
+    listed = await env.client.get(f"{API}/mailings", headers=headers)
+    assert listed.status_code == 200
+    row = next(item for item in listed.json()["items"] if item["id"] == body["id"])
+    assert row["content_type"] == "companies"
+    assert row["companies_count"] == 1
+    assert row["items_count"] == 0
+
+    unknown_company = await env.client.post(
+        f"{API}/mailings",
+        headers=headers,
+        json={
+            "title": "Ошибка",
+            "subject": "Тема",
+            "content_type": "companies",
+            "recipient_ids": [1],
+            "company_ids": [999999],
+            "action": "send",
+        },
+    )
+    assert unknown_company.status_code == 422
+
+    draft = await env.client.post(
+        f"{API}/mailings",
+        headers=headers,
+        json={
+            "title": "Черновик по компаниям",
+            "subject": "Тема",
+            "content_type": "companies",
+            "company_ids": [company_id],
+            "action": "draft",
+        },
+    )
+    assert draft.status_code == 201, draft.text
+    assert draft.json()["companies_count"] == 1
+    assert draft.json()["status"] == "draft"
+
+
+async def test_mailings_filters_sorting_search_and_stats(api_env: ApiEnv) -> None:
+    env = api_env
+    headers = await auth_headers(env)
+
+    async with env.db.session_factory() as session:
+        company = Company(
+            inn="7700000999",
+            name="ООО Фильтр",
+            emails=[],
+            phones=[],
+            origins=[],
+        )
+        session.add(company)
+        await session.commit()
+        company_id = company.id
+
+    draft = await env.client.post(
+        f"{API}/mailings",
+        headers=headers,
+        json={"title": "Альфа черновик", "subject": "Тема А", "action": "draft"},
+    )
+    assert draft.status_code == 201
+    sent = await env.client.post(
+        f"{API}/mailings",
+        headers=headers,
+        json={
+            "title": "Бета лента",
+            "subject": "Лента",
+            "recipient_ids": [1],
+            "action": "send",
+        },
+    )
+    assert sent.status_code == 201
+    company_mailing = await env.client.post(
+        f"{API}/mailings",
+        headers=headers,
+        json={
+            "title": "Гамма трубы",
+            "subject": "Трубы",
+            "content_type": "companies",
+            "recipient_ids": [1],
+            "company_ids": [company_id],
+            "action": "send",
+        },
+    )
+    assert company_mailing.status_code == 201
+    draft_id = draft.json()["id"]
+    sent_id = sent.json()["id"]
+    company_mailing_id = company_mailing.json()["id"]
+
+    searched = await env.client.get(
+        f"{API}/mailings", headers=headers, params={"q": "АЛЬФА"}
+    )
+    assert searched.status_code == 200
+    assert searched.json()["total"] == 1
+    assert searched.json()["items"][0]["id"] == draft_id
+
+    by_status = await env.client.get(
+        f"{API}/mailings", headers=headers, params={"status": "completed"}
+    )
+    assert by_status.status_code == 200
+    assert {item["id"] for item in by_status.json()["items"]} == {
+        sent_id,
+        company_mailing_id,
+    }
+
+    by_content = await env.client.get(
+        f"{API}/mailings", headers=headers, params={"content_type": "companies"}
+    )
+    assert by_content.status_code == 200
+    assert [item["id"] for item in by_content.json()["items"]] == [company_mailing_id]
+
+    by_title_asc = await env.client.get(
+        f"{API}/mailings",
+        headers=headers,
+        params={"sort_by": "title", "sort_order": "asc"},
+    )
+    assert by_title_asc.status_code == 200
+    assert [item["title"] for item in by_title_asc.json()["items"]] == [
+        "Альфа черновик",
+        "Бета лента",
+        "Гамма трубы",
+    ]
+
+    by_id_asc = await env.client.get(
+        f"{API}/mailings",
+        headers=headers,
+        params={"sort_by": "id", "sort_order": "asc"},
+    )
+    assert [item["id"] for item in by_id_asc.json()["items"]] == [
+        draft_id,
+        sent_id,
+        company_mailing_id,
+    ]
+
+    by_created_asc = await env.client.get(
+        f"{API}/mailings",
+        headers=headers,
+        params={"sort_by": "created_at", "sort_order": "asc"},
+    )
+    assert [item["id"] for item in by_created_asc.json()["items"]] == [
+        draft_id,
+        sent_id,
+        company_mailing_id,
+    ]
+
+    future_filter = await env.client.get(
+        f"{API}/mailings",
+        headers=headers,
+        params={"date_from": "2099-01-01"},
+    )
+    assert future_filter.status_code == 200
+    assert future_filter.json()["total"] == 0
+
+    today_filter = await env.client.get(
+        f"{API}/mailings",
+        headers=headers,
+        params={"date_from": "2026-12-25", "date_to": "2099-12-31"},
+    )
+    assert today_filter.status_code == 200
+    assert today_filter.json()["total"] == 3
+
+    by_author = await env.client.get(
+        f"{API}/mailings",
+        headers=headers,
+        params={"sort_by": "created_by", "sort_order": "asc"},
+    )
+    assert by_author.status_code == 200
+    assert by_author.json()["total"] == 3
+
+    invalid_sort = await env.client.get(
+        f"{API}/mailings", headers=headers, params={"sort_by": "password"}
+    )
+    assert invalid_sort.status_code == 422

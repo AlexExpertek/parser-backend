@@ -3,7 +3,12 @@ from collections.abc import Callable
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import Settings
-from app.core.security import create_access_token, hash_password, verify_password
+from app.core.security import (
+    create_access_token,
+    create_refresh_token,
+    hash_password,
+    verify_password,
+)
 from app.db.models import User
 from app.repositories.users import UserRepository
 
@@ -26,6 +31,10 @@ class AuthService:
     @staticmethod
     def issue_token(user: User, settings: Settings) -> str:
         return create_access_token(user.username, settings)
+
+    @staticmethod
+    def issue_refresh_token(user: User, settings: Settings) -> str:
+        return create_refresh_token(user.username, settings)
 
 
 async def bootstrap_users(

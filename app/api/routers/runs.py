@@ -116,6 +116,7 @@ async def get_run_items(
     run_id: int,
     source_id: int | None = Query(None),
     q: str | None = Query(None),
+    industry_id: int | None = Query(None),
     limit: int = Query(50, ge=1, le=500),
     offset: int = Query(0, ge=0),
     session: AsyncSession = Depends(get_session),
@@ -127,6 +128,7 @@ async def get_run_items(
         run_id=run_id,
         source_id=source_id,
         q=q,
+        industry_id=industry_id,
         limit=limit,
         offset=offset,
     )

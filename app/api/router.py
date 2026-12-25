@@ -5,6 +5,7 @@ from app.api.routers import (
     companies,
     exports,
     health,
+    industries,
     items,
     runs,
     search_settings,
@@ -18,5 +19,6 @@ api_router.include_router(runs.router)
 api_router.include_router(items.router)
 api_router.include_router(sources.router)
 api_router.include_router(companies.router)
+api_router.include_router(industries.router)
 api_router.include_router(exports.router)
 api_router.include_router(search_settings.router)

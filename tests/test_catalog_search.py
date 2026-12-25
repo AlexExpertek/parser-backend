@@ -7,7 +7,7 @@ from sqlalchemy import select
 from app.db.enums import RunStatus
 from app.db.models import Company, CrawlRun, RunCompany
 from app.repositories.runs import RunRepository
-from app.services import company_search_service as company_search_module
+from app.services import company_providers as company_providers_module
 from app.services.catalog_search import (
     PRODUCTCENTER_BASE,
     PROIZVODITEL_BASE,
@@ -242,10 +242,10 @@ async def test_company_search_combines_all_three_providers_and_dedupes(
         ]
 
     monkeypatch.setattr(
-        company_search_module, "search_productcenter", fake_productcenter
+        company_providers_module, "search_productcenter", fake_productcenter
     )
     monkeypatch.setattr(
-        company_search_module, "search_proizvoditel_rf", fake_proizvoditel
+        company_providers_module, "search_proizvoditel_rf", fake_proizvoditel
     )
 
     async with test_db.session_factory() as session:

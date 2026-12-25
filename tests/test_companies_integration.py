@@ -6,6 +6,7 @@ from sqlalchemy import select
 
 from app.db.enums import LogLevel, RunStatus
 from app.db.models import Company, CrawlRun, RunCompany, RunLog
+from app.repositories.companies import CompanyRepository
 from app.repositories.runs import RunRepository
 from app.services.checko import (
     CheckoClient,
@@ -298,3 +299,28 @@ async def test_checko_client_missing_key_unit(fake_redis: Any) -> None:
             await client.search_by_okved("23.20")
     finally:
         await client.close()
+
+
+async def test_company_repository_find_by_name_is_cyrillic_case_insensitive(
+    test_db: Any,
+) -> None:
+    async with test_db.session_factory() as session:
+        company = Company(
+            name="ООО Огнеупор",
+            emails=[],
+            phones=[],
+            origins=[],
+        )
+        session.add(company)
+        await session.commit()
+        company_id = company.id
+
+    async with test_db.session_factory() as session:
+        repo = CompanyRepository(session)
+        lower = await repo.find_by_name("ооо огнеупор")
+        upper = await repo.find_by_name("ООО ОГНЕУПОР")
+        trimmed = await repo.find_by_name("  ооо огнеупор  ")
+
+    assert lower is not None and lower.id == company_id
+    assert upper is not None and upper.id == company_id
+    assert trimmed is not None and trimmed.id == company_id

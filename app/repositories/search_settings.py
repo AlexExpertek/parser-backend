@@ -1,9 +1,11 @@
 from typing import Any
 
-from sqlalchemy import func, select, update
+from sqlalchemy import func, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.models import SearchSetting
+
+VERSION_LOCK_KEY = 727271
 
 
 class SearchSettingsRepository:
@@ -46,6 +48,9 @@ class SearchSettingsRepository:
         comment: str | None,
         created_by: str | None,
     ) -> SearchSetting:
+        await self.session.execute(
+            text("SELECT pg_advisory_xact_lock(:key)"), {"key": VERSION_LOCK_KEY}
+        )
         max_version = (
             await self.session.execute(
                 select(func.coalesce(func.max(SearchSetting.version), 0))

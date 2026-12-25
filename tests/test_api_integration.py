@@ -5,11 +5,12 @@ from typing import Any
 import httpx
 import pytest
 import pytest_asyncio
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_arq_pool, get_redis
 from app.core.config import Settings, get_settings
-from app.db.models import Company, CrawlRun, Page
+from app.db.models import Company, CrawlRun, Item, Page, Source
 from app.db.session import get_session
 from app.main import create_app
 from app.services.checko import CheckoClient
@@ -397,6 +398,35 @@ async def test_company_search_run_is_enqueued(api_env: ApiEnv) -> None:
         },
     )
     assert no_keywords.status_code == 422
+    google_no_keywords = await env.client.post(
+        f"{API}/runs",
+        headers=headers,
+        json={
+            "kind": "company_search",
+            "company_search": {
+                "providers": ["google"],
+                "okved_codes": [],
+                "keywords": [],
+            },
+        },
+    )
+    assert google_no_keywords.status_code == 422
+    google_run = await env.client.post(
+        f"{API}/runs",
+        headers=headers,
+        json={
+            "kind": "company_search",
+            "company_search": {
+                "providers": ["google"],
+                "okved_codes": [],
+                "keywords": ["алюминий"],
+            },
+        },
+    )
+    assert google_run.status_code == 201, google_run.text
+    assert google_run.json()["params"]["providers"] == ["google"]
+    assert google_run.json()["params"]["keywords"] == ["алюминий"]
+    assert google_run.json()["params"]["okved_codes"] == []
     catalog_run = await env.client.post(
         f"{API}/runs",
         headers=headers,
@@ -567,3 +597,567 @@ async def test_company_enrichment_from_checko(
     assert body["region"] == "Москва"
     assert body["okved_codes"] == ["23.20", "23.20.10"]
     assert len(body["origins"]) == 1
+
+
+async def test_industries_tree_crud_item_linking_and_filtering(api_env: ApiEnv) -> None:
+    env = api_env
+    assert (await env.client.get(f"{API}/industries")).status_code == 401
+    headers = await auth_headers(env)
+
+    root = await env.client.post(
+        f"{API}/industries",
+        headers=headers,
+        json={
+            "name": "Строительство",
+            "description": "Строительная отрасль",
+            "keywords": ["фасад", "кровля", "фасад", "  "],
+        },
+    )
+    assert root.status_code == 201, root.text
+    root_body = root.json()
+    assert root_body["name"] == "Строительство"
+    assert root_body["parent_id"] is None
+    assert root_body["keywords"] == ["фасад", "кровля"]
+    assert root_body["children"] == []
+    assert root_body["items_count"] == 0
+    root_id = root_body["id"]
+
+    duplicate = await env.client.post(
+        f"{API}/industries", headers=headers, json={"name": " строительство "}
+    )
+    assert duplicate.status_code == 409
+
+    missing_parent = await env.client.post(
+        f"{API}/industries", headers=headers, json={"name": "Сирота", "parent_id": 99999}
+    )
+    assert missing_parent.status_code == 404
+
+    invalid = await env.client.post(f"{API}/industries", headers=headers, json={"name": ""})
+    assert invalid.status_code == 422
+
+    child = await env.client.post(
+        f"{API}/industries",
+        headers=headers,
+        json={"name": "Фасады", "parent_id": root_id, "keywords": ["фасад"]},
+    )
+    assert child.status_code == 201, child.text
+    child_id = child.json()["id"]
+
+    grandchild = await env.client.post(
+        f"{API}/industries",
+        headers=headers,
+        json={"name": "Вентилируемые фасады", "parent_id": child_id, "keywords": ["вентфасад"]},
+    )
+    assert grandchild.status_code == 201, grandchild.text
+    grandchild_id = grandchild.json()["id"]
+
+    other_root = await env.client.post(
+        f"{API}/industries", headers=headers, json={"name": "Нефтехимия"}
+    )
+    assert other_root.status_code == 201
+    other_id = other_root.json()["id"]
+
+    same_name_other_parent = await env.client.post(
+        f"{API}/industries", headers=headers, json={"name": "Фасады", "parent_id": other_id}
+    )
+    assert same_name_other_parent.status_code == 201
+
+    tree = await env.client.get(f"{API}/industries", headers=headers)
+    assert tree.status_code == 200
+    roots = tree.json()
+    assert [node["name"] for node in roots] == ["Нефтехимия", "Строительство"]
+    building = next(node for node in roots if node["id"] == root_id)
+    assert [node["name"] for node in building["children"]] == ["Фасады"]
+    assert building["children"][0]["children"][0]["id"] == grandchild_id
+
+    detail = await env.client.get(f"{API}/industries/{root_id}", headers=headers)
+    assert detail.status_code == 200
+    assert detail.json()["children"][0]["children"][0]["id"] == grandchild_id
+    assert (await env.client.get(f"{API}/industries/99999", headers=headers)).status_code == 404
+
+    updated = await env.client.put(
+        f"{API}/industries/{child_id}",
+        headers=headers,
+        json={
+            "name": "Фасадные системы",
+            "parent_id": root_id,
+            "description": "Системы фасадов",
+            "keywords": ["фасад", "вентфасад"],
+        },
+    )
+    assert updated.status_code == 200, updated.text
+    updated_body = updated.json()
+    assert updated_body["name"] == "Фасадные системы"
+    assert updated_body["description"] == "Системы фасадов"
+    assert updated_body["keywords"] == ["фасад", "вентфасад"]
+    assert updated_body["children"][0]["id"] == grandchild_id
+
+    cycle = await env.client.put(
+        f"{API}/industries/{root_id}",
+        headers=headers,
+        json={"name": "Строительство", "parent_id": grandchild_id},
+    )
+    assert cycle.status_code == 409
+    self_parent = await env.client.put(
+        f"{API}/industries/{root_id}",
+        headers=headers,
+        json={"name": "Строительство", "parent_id": root_id},
+    )
+    assert self_parent.status_code == 409
+
+    moved = await env.client.put(
+        f"{API}/industries/{child_id}",
+        headers=headers,
+        json={
+            "name": "Фасадные системы",
+            "parent_id": other_id,
+            "description": "Системы фасадов",
+            "keywords": ["фасад", "вентфасад"],
+        },
+    )
+    assert moved.status_code == 200, moved.text
+    assert moved.json()["parent_id"] == other_id
+    move_duplicate = await env.client.put(
+        f"{API}/industries/{child_id}",
+        headers=headers,
+        json={"name": "Фасады", "parent_id": other_id},
+    )
+    assert move_duplicate.status_code == 409
+
+    async with env.db.session_factory() as session:
+        source = Source(
+            key="industry_site",
+            name="Сайт индустрии",
+            base_url="https://industry.example/",
+            start_urls=["https://industry.example/"],
+            mode="http",
+            obey_robots=True,
+            include_patterns=[],
+            exclude_patterns=[],
+            product_link_patterns=[],
+            selectors={},
+            auth={},
+            enabled=True,
+        )
+        run = CrawlRun(status="completed", trigger="manual", params={})
+        session.add_all([source, run])
+        await session.flush()
+        item_one = Item(
+            run_id=run.id,
+            source_id=source.id,
+            url="https://industry.example/product/1",
+            name="Лента для вентилируемых фасадов",
+            emails=[],
+            phones=[],
+            characteristics={},
+            keywords=["алюминиевая лента"],
+            score=10.0,
+        )
+        item_two = Item(
+            run_id=run.id,
+            source_id=source.id,
+            url="https://industry.example/product/2",
+            name="Труба для нефтехимии",
+            emails=[],
+            phones=[],
+            characteristics={},
+            keywords=["алюминиевая труба"],
+            score=8.0,
+        )
+        session.add_all([item_one, item_two])
+        await session.commit()
+        run_id = run.id
+        item_one_id = item_one.id
+        item_two_id = item_two.id
+
+    linked = await env.client.put(
+        f"{API}/items/{item_one_id}/industries",
+        headers=headers,
+        json={"industry_ids": [grandchild_id, grandchild_id]},
+    )
+    assert linked.status_code == 200, linked.text
+    assert [entry["id"] for entry in linked.json()["industries"]] == [grandchild_id]
+
+    unknown_link = await env.client.put(
+        f"{API}/items/{item_one_id}/industries",
+        headers=headers,
+        json={"industry_ids": [99999]},
+    )
+    assert unknown_link.status_code == 422
+    missing_item = await env.client.put(
+        f"{API}/items/99999/industries", headers=headers, json={"industry_ids": []}
+    )
+    assert missing_item.status_code == 404
+
+    linked_two = await env.client.put(
+        f"{API}/items/{item_two_id}/industries",
+        headers=headers,
+        json={"industry_ids": [other_id]},
+    )
+    assert linked_two.status_code == 200
+
+    by_root = await env.client.get(
+        f"{API}/items", headers=headers, params={"industry_id": root_id}
+    )
+    assert by_root.status_code == 200
+    assert by_root.json()["total"] == 0
+
+    by_child = await env.client.get(
+        f"{API}/items", headers=headers, params={"industry_id": child_id}
+    )
+    assert by_child.status_code == 200
+    assert by_child.json()["total"] == 1
+    assert by_child.json()["items"][0]["id"] == item_one_id
+    assert by_child.json()["items"][0]["industries"][0]["id"] == grandchild_id
+
+    by_other = await env.client.get(
+        f"{API}/items", headers=headers, params={"industry_id": other_id}
+    )
+    assert by_other.status_code == 200
+    assert by_other.json()["total"] == 2
+    assert {entry["id"] for entry in by_other.json()["items"]} == {item_one_id, item_two_id}
+
+    by_run = await env.client.get(
+        f"{API}/runs/{run_id}/items", headers=headers, params={"industry_id": other_id}
+    )
+    assert by_run.status_code == 200
+    assert by_run.json()["total"] == 2
+
+    unknown_filter = await env.client.get(
+        f"{API}/items", headers=headers, params={"industry_id": 99999}
+    )
+    assert unknown_filter.status_code == 200
+    assert unknown_filter.json()["total"] == 0
+
+    exported = await env.client.get(
+        f"{API}/items/export",
+        headers=headers,
+        params={"industry_id": other_id, "format": "csv"},
+    )
+    assert exported.status_code == 200
+    csv_text = exported.content.decode("utf-8-sig")
+    assert "Сферы" in csv_text
+    assert "Вентилируемые фасады" in csv_text
+    assert "Труба для нефтехимии" in csv_text
+
+    other_tree = await env.client.get(f"{API}/industries/{other_id}", headers=headers)
+    other_node = other_tree.json()
+    assert other_node["items_count"] == 2
+    moved_node = next(node for node in other_node["children"] if node["id"] == child_id)
+    assert moved_node["items_count"] == 1
+    assert moved_node["children"][0]["items_count"] == 1
+
+    delete_parent = await env.client.delete(f"{API}/industries/{other_id}", headers=headers)
+    assert delete_parent.status_code == 409
+    delete_parent_child = await env.client.delete(
+        f"{API}/industries/{child_id}", headers=headers
+    )
+    assert delete_parent_child.status_code == 409
+    delete_leaf = await env.client.delete(
+        f"{API}/industries/{grandchild_id}", headers=headers
+    )
+    assert delete_leaf.status_code == 204
+    assert (
+        await env.client.delete(f"{API}/industries/{grandchild_id}", headers=headers)
+    ).status_code == 404
+    after_delete = await env.client.get(
+        f"{API}/items", headers=headers, params={"industry_id": other_id}
+    )
+    assert after_delete.json()["total"] == 1
+    assert after_delete.json()["items"][0]["id"] == item_two_id
+    item_after = await env.client.get(
+        f"{API}/items", headers=headers, params={"q": "вентилируемых"}
+    )
+    assert item_after.json()["items"][0]["industries"] == []
+    delete_child = await env.client.delete(f"{API}/industries/{child_id}", headers=headers)
+    assert delete_child.status_code == 204
+
+
+async def test_industries_reclassify_existing_items_and_preserve_manual(
+    api_env: ApiEnv,
+) -> None:
+    env = api_env
+    headers = await auth_headers(env)
+
+    async with env.db.session_factory() as session:
+        source = Source(
+            key="industry_reclass_site",
+            name="Сайт пересчёта",
+            base_url="https://reclass.example/",
+            start_urls=["https://reclass.example/"],
+            mode="http",
+            obey_robots=True,
+            include_patterns=[],
+            exclude_patterns=[],
+            product_link_patterns=[],
+            selectors={},
+            auth={},
+            enabled=True,
+        )
+        run = CrawlRun(status="completed", trigger="manual", params={})
+        session.add_all([source, run])
+        await session.flush()
+        tape_item = Item(
+            run_id=run.id,
+            source_id=source.id,
+            url="https://reclass.example/tape",
+            name="Алюминиевая лента",
+            emails=[],
+            phones=[],
+            characteristics={},
+            keywords=["алюминиевая лента"],
+            score=10.0,
+        )
+        facade_item = Item(
+            run_id=run.id,
+            source_id=source.id,
+            url="https://reclass.example/facade",
+            name="Лист для фасадов",
+            emails=[],
+            phones=[],
+            characteristics={},
+            keywords=["алюминиевый лист"],
+            score=8.0,
+        )
+        session.add_all([tape_item, facade_item])
+        await session.commit()
+        tape_item_id = tape_item.id
+        facade_item_id = facade_item.id
+
+    facade = await env.client.post(
+        f"{API}/industries", headers=headers, json={"name": "Фасады", "keywords": ["фасад"]}
+    )
+    assert facade.status_code == 201, facade.text
+    facade_id = facade.json()["id"]
+
+    by_facade = await env.client.get(
+        f"{API}/items", headers=headers, params={"industry_id": facade_id}
+    )
+    assert by_facade.status_code == 200
+    assert [entry["id"] for entry in by_facade.json()["items"]] == [facade_item_id]
+
+    tape = await env.client.post(
+        f"{API}/industries", headers=headers, json={"name": "Лента", "keywords": ["лента"]}
+    )
+    assert tape.status_code == 201, tape.text
+    tape_id = tape.json()["id"]
+
+    by_tape = await env.client.get(
+        f"{API}/items", headers=headers, params={"industry_id": tape_id}
+    )
+    assert by_tape.status_code == 200
+    assert [entry["id"] for entry in by_tape.json()["items"]] == [tape_item_id]
+
+    manual_clear = await env.client.put(
+        f"{API}/items/{facade_item_id}/industries",
+        headers=headers,
+        json={"industry_ids": []},
+    )
+    assert manual_clear.status_code == 200
+    assert manual_clear.json()["industries"] == []
+
+    changed = await env.client.put(
+        f"{API}/industries/{tape_id}",
+        headers=headers,
+        json={"name": "Лента", "parent_id": None, "description": None, "keywords": ["фасад"]},
+    )
+    assert changed.status_code == 200, changed.text
+
+    tape_items_after = await env.client.get(
+        f"{API}/items", headers=headers, params={"q": "Алюминиевая лента"}
+    )
+    assert tape_items_after.json()["items"][0]["industries"] == []
+    facade_search = await env.client.get(
+        f"{API}/items", headers=headers, params={"q": "Лист для фасадов"}
+    )
+    assert facade_search.json()["items"][0]["industries"] == []
+
+    manual_set = await env.client.put(
+        f"{API}/items/{facade_item_id}/industries",
+        headers=headers,
+        json={"industry_ids": [facade_id]},
+    )
+    assert manual_set.status_code == 200
+    assert [entry["id"] for entry in manual_set.json()["industries"]] == [facade_id]
+    assert tape_item_id != facade_item_id
+
+
+async def test_industry_sync_auto_links_only_updates_target_items(test_db: Any) -> None:
+    from app.db.models import Industry, ItemIndustry
+    from app.repositories.industries import IndustryRepository
+
+    async with test_db.session_factory() as session:
+        source = Source(
+            key="sync_site",
+            name="Сайт",
+            base_url="https://sync.example/",
+            start_urls=["https://sync.example/"],
+            mode="http",
+            obey_robots=True,
+            include_patterns=[],
+            exclude_patterns=[],
+            product_link_patterns=[],
+            selectors={},
+            auth={},
+            enabled=True,
+        )
+        run = CrawlRun(status="completed", trigger="manual", params={})
+        industry = Industry(name="Лента", keywords=["лента"])
+        session.add_all([source, run, industry])
+        await session.flush()
+        item_one = Item(
+            run_id=run.id,
+            source_id=source.id,
+            url="https://sync.example/1",
+            name="Лента 1",
+            emails=[],
+            phones=[],
+            characteristics={},
+            keywords=[],
+            score=1.0,
+        )
+        item_two = Item(
+            run_id=run.id,
+            source_id=source.id,
+            url="https://sync.example/2",
+            name="Лента 2",
+            emails=[],
+            phones=[],
+            characteristics={},
+            keywords=[],
+            score=1.0,
+        )
+        session.add_all([item_one, item_two])
+        await session.flush()
+        session.add_all(
+            [
+                ItemIndustry(item_id=item_one.id, industry_id=industry.id, is_manual=False),
+                ItemIndustry(item_id=item_two.id, industry_id=industry.id, is_manual=False),
+            ]
+        )
+        await session.commit()
+        item_one_id = item_one.id
+        item_two_id = item_two.id
+
+    async with test_db.session_factory() as session:
+        repo = IndustryRepository(session)
+        await repo.sync_auto_links({item_one_id: []})
+
+    async with test_db.session_factory() as session:
+        rows = (
+            await session.execute(
+                select(ItemIndustry.item_id, ItemIndustry.industry_id).where(
+                    ItemIndustry.item_id.in_([item_one_id, item_two_id])
+                )
+            )
+        ).all()
+    assert rows == [(item_two_id, industry.id)]
+
+
+async def test_export_escapes_formula_values(api_env: ApiEnv) -> None:
+    from io import BytesIO
+
+    from openpyxl import load_workbook
+
+    env = api_env
+    headers = await auth_headers(env)
+    async with env.db.session_factory() as session:
+        source = Source(
+            key="export_site",
+            name="Сайт экспорта",
+            base_url="https://export.example/",
+            start_urls=["https://export.example/"],
+            mode="http",
+            obey_robots=True,
+            include_patterns=[],
+            exclude_patterns=[],
+            product_link_patterns=[],
+            selectors={},
+            auth={},
+            enabled=True,
+        )
+        run = CrawlRun(status="completed", trigger="manual", params={})
+        session.add_all([source, run])
+        await session.flush()
+        session.add(
+            Item(
+                run_id=run.id,
+                source_id=source.id,
+                url="https://export.example/1",
+                name="=1+1",
+                article="+cmd",
+                description="-2+3",
+                emails=[],
+                phones=[],
+                characteristics={},
+                keywords=[],
+                score=1.0,
+            )
+        )
+        await session.commit()
+
+    csv_response = await env.client.get(
+        f"{API}/items/export", headers=headers, params={"format": "csv"}
+    )
+    assert csv_response.status_code == 200
+    csv_text = csv_response.content.decode("utf-8-sig")
+    assert "'=1+1" in csv_text
+    assert "'+cmd" in csv_text
+    assert "'-2+3" in csv_text
+
+    xlsx_response = await env.client.get(
+        f"{API}/items/export", headers=headers, params={"format": "xlsx"}
+    )
+    assert xlsx_response.status_code == 200
+    workbook = load_workbook(BytesIO(xlsx_response.content))
+    sheet = workbook.active
+    assert sheet.cell(row=2, column=2).value == "'=1+1"
+    assert sheet.cell(row=2, column=2).data_type == "s"
+    assert sheet.cell(row=2, column=3).value == "'+cmd"
+    assert sheet.cell(row=2, column=8).value == "'-2+3"
+
+
+async def test_cancel_finished_run_is_not_accepted(api_env: ApiEnv) -> None:
+    env = api_env
+    headers = await auth_headers(env)
+    created = await env.client.post(f"{API}/runs", headers=headers, json={})
+    assert created.status_code == 201
+    run_id = created.json()["id"]
+
+    async with env.db.session_factory() as session:
+        run = await session.get(CrawlRun, run_id)
+        assert run is not None
+        run.status = "completed"
+        await session.commit()
+
+    response = await env.client.post(f"{API}/runs/{run_id}/cancel", headers=headers)
+    assert response.status_code == 200
+    assert response.json()["cancel_requested"] is False
+    assert f"run:{run_id}:cancel" not in env.redis.values
+
+
+async def test_search_settings_concurrent_saves_are_serialized(api_env: ApiEnv) -> None:
+    import asyncio
+
+    env = api_env
+    headers = await auth_headers(env)
+    seeded = await env.client.get(f"{API}/search-settings", headers=headers)
+    assert seeded.status_code == 200
+
+    async def save(comment: str) -> httpx.Response:
+        return await env.client.put(
+            f"{API}/search-settings",
+            headers=headers,
+            json={"config": valid_search_config(), "comment": comment},
+        )
+
+    first, second = await asyncio.gather(save("A"), save("B"))
+    assert first.status_code == 200, first.text
+    assert second.status_code == 200, second.text
+    assert sorted([first.json()["version"], second.json()["version"]]) == [2, 3]
+
+    history = await env.client.get(f"{API}/search-settings/history", headers=headers)
+    assert history.status_code == 200
+    body = history.json()
+    assert body["total"] == 3
+    assert sum(1 for item in body["items"] if item["is_active"]) == 1

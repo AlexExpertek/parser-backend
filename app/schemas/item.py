@@ -3,6 +3,8 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from app.schemas.industry import IndustryBrief
+
 
 class ItemResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
@@ -22,6 +24,7 @@ class ItemResponse(BaseModel):
     characteristics: dict[str, Any] = Field(default_factory=dict)
     keywords: list[str] = Field(default_factory=list)
     score: float = 0.0
+    industries: list[IndustryBrief] = Field(default_factory=list)
     created_at: datetime
 
 
@@ -30,3 +33,7 @@ class ItemListResponse(BaseModel):
     total: int
     limit: int
     offset: int
+
+
+class ItemIndustriesUpdateRequest(BaseModel):
+    industry_ids: list[int] = Field(default_factory=list)

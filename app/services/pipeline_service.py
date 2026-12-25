@@ -13,7 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from app.core.config import Settings
 from app.core.exceptions import FetchError, SourceAuthError
 from app.db.enums import FetchMode, LogLevel, RunStatus
-from app.db.models import Item, Page
+from app.db.models import Item, ItemIndustry, Page
 from app.parser.config import KeywordConfig, SourceConfig, load_keywords
 from app.parser.dedupe.dedupe import DedupeTracker
 from app.parser.discovery.links import LinkFilter, extract_links
@@ -24,6 +24,7 @@ from app.parser.fetch.detection import page_needs_browser
 from app.parser.fetch.http_fetcher import HttpFetcher
 from app.parser.fetch.rate_limit import DomainRateLimiter
 from app.parser.fetch.robots import RobotsPolicy
+from app.parser.filter.industries import IndustryClassifier, IndustryRule
 from app.parser.filter.keywords import KeywordMatcher
 from app.parser.models import ExtractedItem
 from app.parser.normalize import (
@@ -35,6 +36,7 @@ from app.parser.normalize import (
     normalize_phone,
     root_domain,
 )
+from app.repositories.industries import IndustryRepository
 from app.repositories.items import ItemRepository
 from app.repositories.logs import LogRepository
 from app.repositories.pages import PageRepository
@@ -183,6 +185,16 @@ class PipelineService:
             if search_config_payload is None:
                 active_setting = await SearchSettingsService(session, self.settings).ensure_active()
                 search_config_payload = active_setting.config
+            industry_rows = await IndustryRepository(session).list_all()
+            industry_rules = [
+                IndustryRule(
+                    id=row.id,
+                    parent_id=row.parent_id,
+                    name=row.name,
+                    keywords=tuple(row.keywords or []),
+                )
+                for row in industry_rows
+            ]
 
         if not selected_configs:
             await self._log(LogLevel.WARNING, "Нет включённых источников для обхода")
@@ -197,6 +209,7 @@ class PipelineService:
             )
             keyword_config = load_keywords(self.settings.keywords_config_path)
         matcher = KeywordMatcher.from_config(keyword_config)
+        industry_classifier = IndustryClassifier(industry_rules)
 
         cancelled = False
         for config, source_id in selected_configs:
@@ -210,7 +223,7 @@ class PipelineService:
             )
             await self._log(LogLevel.INFO, f"Источник: {config.name} ({config.base_url})")
             try:
-                await self._process_source(config, source_id, matcher)
+                await self._process_source(config, source_id, matcher, industry_classifier)
             except Exception as exc:
                 logger.exception("Source %s failed", config.key)
                 await self._log(
@@ -236,6 +249,7 @@ class PipelineService:
         config: SourceConfig,
         source_id: int,
         matcher: KeywordMatcher,
+        industry_classifier: IndustryClassifier,
     ) -> None:
         max_pages = config.max_pages or self.settings.default_max_pages
         max_depth = (
@@ -299,7 +313,9 @@ class PipelineService:
                     else:
                         outcomes.append(result)
 
-                await self._persist_batch(outcomes, config, source_id, matcher, dedupe)
+                await self._persist_batch(
+                    outcomes, config, source_id, matcher, dedupe, industry_classifier
+                )
 
                 for outcome in outcomes:
                     if outcome.skipped or outcome.error:
@@ -488,6 +504,7 @@ class PipelineService:
         source_id: int,
         matcher: KeywordMatcher,
         dedupe: DedupeTracker,
+        industry_classifier: IndustryClassifier,
     ) -> None:
         pages_delta = 0
         items_delta = 0
@@ -549,6 +566,19 @@ class PipelineService:
                 if new_items:
                     page.is_relevant = True
                     await items_repo.bulk_add(new_items)
+                    industry_links: list[ItemIndustry] = []
+                    for item in new_items:
+                        matched_ids = industry_classifier.match(
+                            item.name,
+                            item.description,
+                            item.characteristics,
+                        )
+                        for industry_id in matched_ids:
+                            industry_links.append(
+                                ItemIndustry(item_id=item.id, industry_id=industry_id)
+                            )
+                    if industry_links:
+                        await items_repo.bulk_add_industry_links(industry_links)
                     items_delta += len(new_items)
 
             await session.commit()

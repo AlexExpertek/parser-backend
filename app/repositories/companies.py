@@ -32,7 +32,9 @@ class CompanyRepository:
 
     async def find_by_name(self, name: str) -> Company | None:
         result = await self.session.execute(
-            select(Company).where(func.lower(Company.name) == name.lower())
+            select(Company).where(
+                func.lower(Company.name.collate(ICU_COLLATION)) == name.strip().lower()
+            )
         )
         return result.scalars().first()
 

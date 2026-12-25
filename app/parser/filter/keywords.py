@@ -34,12 +34,12 @@ def _raw_phrase_tokens(text: str) -> list[str]:
     return [token.lower() for token in _PHRASE_TOKEN_RE.findall(text)]
 
 
-def _phrase_lemmas(text: str) -> list[str]:
+def phrase_lemmas(text: str) -> list[str]:
     """Ordered lemmas for phrase matching; keeps numbers/codes/gost tokens intact."""
     return [_lemma(token) for token in _raw_phrase_tokens(text)]
 
 
-def _match_sequence(haystack: list[str], needle: list[str]) -> bool:
+def match_sequence(haystack: list[str], needle: list[str]) -> bool:
     if not needle or len(needle) > len(haystack):
         return False
     first = needle[0]
@@ -50,7 +50,7 @@ def _match_sequence(haystack: list[str], needle: list[str]) -> bool:
     return False
 
 
-def _characteristics_text(characteristics: dict[str, Any]) -> str:
+def characteristics_text(characteristics: dict[str, Any]) -> str:
     parts: list[str] = []
     for key, value in characteristics.items():
         parts.append(str(key))
@@ -76,7 +76,7 @@ class KeywordMatcher:
         self._priority_phrases: list[tuple[str, list[str], float]] = []
         for item in config.priority_phrases:
             term = item.term.strip()
-            sequence = _phrase_lemmas(term)
+            sequence = phrase_lemmas(term)
             if term and sequence:
                 self._priority_phrases.append((term, sequence, float(item.weight)))
 
@@ -95,7 +95,7 @@ class KeywordMatcher:
             if not term:
                 continue
             is_code = any(char.isdigit() for char in term)
-            sequence = _raw_phrase_tokens(term) if is_code else _phrase_lemmas(term)
+            sequence = _raw_phrase_tokens(term) if is_code else phrase_lemmas(term)
             if sequence:
                 self._boost_terms.append((term, sequence, is_code))
         self._boost_weight = float(config.boost_weight)
@@ -105,7 +105,7 @@ class KeywordMatcher:
         prepared: list[tuple[str, list[str]]] = []
         for raw in terms:
             term = raw.strip()
-            sequence = _phrase_lemmas(term)
+            sequence = phrase_lemmas(term)
             if term and sequence:
                 prepared.append((term, sequence))
         return prepared
@@ -142,7 +142,7 @@ class KeywordMatcher:
         if not needle:
             return False
         if len(needle) > 1:
-            return _match_sequence(field_lemmas, needle)
+            return match_sequence(field_lemmas, needle)
         term = needle[0]
         if term in field_lemmas:
             return True
@@ -160,7 +160,7 @@ class KeywordMatcher:
         fields = [
             (name or "", 2.0),
             (description or "", 1.0),
-            (_characteristics_text(characteristics or {}), 1.0),
+            (characteristics_text(characteristics or {}), 1.0),
         ]
         matched: list[str] = []
         seen: set[str] = set()
@@ -183,16 +183,16 @@ class KeywordMatcher:
         # Ordered lemma sequences per field with field weights.
         name_text = name or ""
         description_text = description or ""
-        characteristics_text = _characteristics_text(characteristics or {})
+        characteristics_body = characteristics_text(characteristics or {})
         fields: list[tuple[list[str], float]] = [
-            (_phrase_lemmas(name_text), _NAME_WEIGHT),
-            (_phrase_lemmas(description_text), _TEXT_WEIGHT),
-            (_phrase_lemmas(characteristics_text), _TEXT_WEIGHT),
+            (phrase_lemmas(name_text), _NAME_WEIGHT),
+            (phrase_lemmas(description_text), _TEXT_WEIGHT),
+            (phrase_lemmas(characteristics_body), _TEXT_WEIGHT),
         ]
         raw_fields = [
             _raw_phrase_tokens(name_text),
             _raw_phrase_tokens(description_text),
-            _raw_phrase_tokens(characteristics_text),
+            _raw_phrase_tokens(characteristics_body),
         ]
         name_lemmas = fields[0][0]
 
@@ -212,7 +212,7 @@ class KeywordMatcher:
             hit_weights = [
                 field_weight
                 for field_lemmas, field_weight in fields
-                if _match_sequence(field_lemmas, sequence)
+                if match_sequence(field_lemmas, sequence)
             ]
             if hit_weights:
                 add_keyword(term)
@@ -224,12 +224,12 @@ class KeywordMatcher:
             material_hits = [
                 term
                 for term, sequence in self._material_terms
-                if any(_match_sequence(field_lemmas, sequence) for field_lemmas, _ in fields)
+                if any(match_sequence(field_lemmas, sequence) for field_lemmas, _ in fields)
             ]
             product_hits = [
                 term
                 for term, sequence in self._product_terms
-                if any(_match_sequence(field_lemmas, sequence) for field_lemmas, _ in fields)
+                if any(match_sequence(field_lemmas, sequence) for field_lemmas, _ in fields)
             ]
             if material_hits and product_hits:
                 for term in material_hits:
@@ -237,10 +237,10 @@ class KeywordMatcher:
                 for term in product_hits:
                     add_keyword(term)
                 name_has_material = any(
-                    _match_sequence(name_lemmas, sequence) for _, sequence in self._material_terms
+                    match_sequence(name_lemmas, sequence) for _, sequence in self._material_terms
                 )
                 name_has_product = any(
-                    _match_sequence(name_lemmas, sequence) for _, sequence in self._product_terms
+                    match_sequence(name_lemmas, sequence) for _, sequence in self._product_terms
                 )
                 name_multiplier = _NAME_WEIGHT if name_has_material and name_has_product else 1.0
                 score += self._material_product_weight * name_multiplier

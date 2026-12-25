@@ -5,7 +5,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 from app.parser.config import KeywordConfig
 
-CompanySearchProvider = Literal["checko", "productcenter", "proizvoditel_rf"]
+CompanySearchProvider = Literal["checko", "productcenter", "proizvoditel_rf", "google"]
 
 
 def _default_providers() -> list[CompanySearchProvider]:
@@ -49,10 +49,10 @@ class CompanySearchParams(BaseModel):
     def validate_search_sources(self) -> "CompanySearchParams":
         if "checko" in self.providers and not self.okved_codes:
             raise ValueError("Для поиска в Checko укажите хотя бы один код ОКВЭД")
-        catalog_providers = {"productcenter", "proizvoditel_rf"}
+        catalog_providers = {"productcenter", "proizvoditel_rf", "google"}
         if catalog_providers.intersection(self.providers) and not self.keywords:
             raise ValueError(
-                "Для поиска в ProductCenter/Производитель.рф укажите ключевые слова"
+                "Для поиска в ProductCenter/Производитель.рф/Google укажите ключевые слова"
             )
         return self
 

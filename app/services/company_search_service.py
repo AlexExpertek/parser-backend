@@ -11,18 +11,17 @@ from app.db.models import Company
 from app.repositories.companies import CompanyRepository
 from app.repositories.logs import LogRepository
 from app.repositories.runs import RunRepository
-from app.services.catalog_search import (
-    create_catalog_http_client,
-    normalize_keywords,
-    search_productcenter,
-    search_proizvoditel_rf,
-)
 from app.services.checko import (
     CheckoClient,
     merge_origin,
-    parse_checko_search_record,
+)
+from app.services.company_providers import (
+    COMPANY_PROVIDERS,
+    ProviderSearchParams,
+    ProviderStatus,
 )
 from app.services.event_bus import EventBus, cancel_key
+from app.services.google_search import GoogleSearchClient
 
 logger = logging.getLogger(__name__)
 
@@ -35,12 +34,16 @@ class CompanySearchService:
         redis: Redis,
         settings: Settings,
         checko_factory: Callable[[Settings, Redis | None], CheckoClient] = CheckoClient,
+        google_factory: Callable[[Settings, Redis | None], GoogleSearchClient] = (
+            GoogleSearchClient
+        ),
     ) -> None:
         self.run_id = run_id
         self.session_factory = session_factory
         self.redis = redis
         self.settings = settings
         self.checko_factory = checko_factory
+        self.google_factory = google_factory
         self.events = EventBus(redis)
 
         self._pages = 0
@@ -49,16 +52,18 @@ class CompanySearchService:
 
     async def run(self) -> None:
         checko = self.checko_factory(self.settings, self.redis)
+        google = self.google_factory(self.settings, self.redis)
         try:
-            await self._execute(checko)
+            await self._execute(checko, google)
         except Exception as exc:
             logger.exception("Company search run %s failed", self.run_id)
             await self._safe_log(LogLevel.ERROR, f"Ошибка поиска компаний: {exc}")
             await self._finish(RunStatus.FAILED, error_message=str(exc))
         finally:
             await checko.close()
+            await google.close()
 
-    async def _execute(self, checko: CheckoClient) -> None:
+    async def _execute(self, checko: CheckoClient, google: GoogleSearchClient) -> None:
         async with self.session_factory() as session:
             runs = RunRepository(session)
             run = await runs.get(self.run_id)
@@ -83,7 +88,7 @@ class CompanySearchService:
                     "errors_count": self._errors,
                 },
             )
-            await self._log(LogLevel.INFO, "Поиск компаний начат")
+            await self.log(LogLevel.INFO, "Поиск компаний начат")
 
             params = run.params if isinstance(run.params, dict) else {}
             providers_raw = params.get("providers")
@@ -120,117 +125,53 @@ class CompanySearchService:
                 else []
             )
 
-        if not okved_codes:
+        if "checko" in providers and not okved_codes:
             raise ValueError("Не указаны коды ОКВЭД для поиска компаний")
 
-        cancelled = False
+        search_params = ProviderSearchParams(
+            okved_codes=okved_codes,
+            regions=regions,
+            active_only=active_only,
+            keywords=extra_keywords,
+        )
         successful_providers = 0
         last_error: str | None = None
         for provider in providers:
-            if await self._is_cancelled():
-                cancelled = True
+            if await self.is_cancelled():
                 break
+            handler = COMPANY_PROVIDERS.get(provider)
+            if handler is None:
+                await self.log(
+                    LogLevel.WARNING, f"Провайдер {provider} пока не поддерживается"
+                )
+                continue
             try:
-                if provider == "checko":
-                    await self._log(LogLevel.INFO, "Провайдер: Чекко API")
-                    region_options: list[str | None] = list(regions) if regions else [None]
-                    for okved in okved_codes:
-                        for region_code in region_options:
-                            if await self._is_cancelled():
-                                cancelled = True
-                                break
-                            label = f"ОКВЭД {okved}"
-                            if region_code:
-                                label = f"{label}, регион {region_code}"
-                            await self._log(
-                                LogLevel.INFO, f"Чекко: поиск по {label}"
-                            )
-                            raw_records = await checko.search_by_okved(
-                                okved,
-                                region=region_code,
-                                active_only=active_only,
-                            )
-                            parsed = [
-                                item
-                                for record in raw_records
-                                if (item := parse_checko_search_record(record)) is not None
-                            ]
-                            linked_new, updated = await self._save_companies(
-                                parsed, provider, matched_okved=okved
-                            )
-                            self._pages += 1
-                            self._companies += linked_new
-                            await self._add_stats(pages=1, items=linked_new)
-                            await self._publish_progress(provider)
-                            await self._log(
-                                LogLevel.INFO,
-                                f"Чекко: {label} — найдено {len(raw_records)}, "
-                                f"новых компаний: {linked_new}, обновлено: {updated}",
-                            )
-                        if cancelled:
-                            break
-                    successful_providers += 1
-                elif provider in {"productcenter", "proizvoditel_rf"}:
-                    keywords = normalize_keywords(extra_keywords)
-                    if not keywords:
-                        await self._log(
-                            LogLevel.WARNING,
-                            f"Провайдер {provider}: не указаны ключевые слова для каталога",
-                        )
-                        continue
-                    title = (
-                        "ProductCenter"
-                        if provider == "productcenter"
-                        else "Производитель.рф"
-                    )
-                    await self._log(
-                        LogLevel.INFO,
-                        f"Провайдер: {title} (ключевые слова: {', '.join(keywords)})",
-                    )
-                    async with create_catalog_http_client() as client:
-                        if provider == "productcenter":
-                            companies = await search_productcenter(client, keywords)
-                        else:
-                            companies = await search_proizvoditel_rf(client, keywords)
-                    linked_new, updated = await self._save_companies(
-                        companies, provider, matched_okved=None
-                    )
-                    self._pages += 1
-                    self._companies += linked_new
-                    await self._add_stats(pages=1, items=linked_new)
-                    await self._publish_progress(provider)
-                    await self._log(
-                        LogLevel.INFO,
-                        f"{title}: найдено {len(companies)}, "
-                        f"новых компаний: {linked_new}, обновлено: {updated}",
-                    )
-                    successful_providers += 1
-                else:
-                    await self._log(
-                        LogLevel.WARNING, f"Провайдер {provider} пока не поддерживается"
-                    )
+                status = await handler.search(self, search_params, checko, google)
             except Exception as exc:
                 last_error = str(exc)
                 self._errors += 1
                 logger.exception("Provider %s failed in run %s", provider, self.run_id)
-                await self._log(
-                    LogLevel.ERROR, f"Ошибка провайдера {provider}: {exc}"
-                )
-                await self._add_stats(errors=1)
-                await self._publish_progress(provider)
-            if cancelled:
+                await self.log(LogLevel.ERROR, f"Ошибка провайдера {provider}: {exc}")
+                await self.add_stats(errors=1)
+                await self.publish_progress(provider)
+            else:
+                if status is ProviderStatus.CANCELLED:
+                    break
+                if status is ProviderStatus.COMPLETED:
+                    successful_providers += 1
+            if await self.is_cancelled():
                 break
 
-        if cancelled or await self._is_cancelled():
-            await self._log(LogLevel.INFO, "Поиск компаний отменён")
+        if await self.is_cancelled():
+            await self.log(LogLevel.INFO, "Поиск компаний отменён")
             await self._finish(RunStatus.CANCELLED)
         elif successful_providers == 0 and last_error:
             raise RuntimeError(last_error)
         else:
-            await self._log(LogLevel.INFO, "Поиск компаний завершён")
+            await self.log(LogLevel.INFO, "Поиск компаний завершён")
             await self._finish(RunStatus.COMPLETED)
 
-    async def _save_companies(
+    async def save_companies(
         self,
         records: list[dict[str, Any]],
         provider: str,
@@ -282,9 +223,7 @@ class CompanySearchService:
                             if parsed.get("status")
                             else None
                         ),
-                        okved_main=(
-                            str(main_okved)[:20] if main_okved else None
-                        ),
+                        okved_main=(str(main_okved)[:20] if main_okved else None),
                         okved_codes=okved_codes,
                         region=(
                             str(parsed["region"])[:255]
@@ -297,19 +236,13 @@ class CompanySearchService:
                             else None
                         ),
                         city=(
-                            str(parsed["city"])[:255]
-                            if parsed.get("city")
-                            else None
+                            str(parsed["city"])[:255] if parsed.get("city") else None
                         ),
                         address=(
-                            str(parsed["address"])
-                            if parsed.get("address")
-                            else None
+                            str(parsed["address"]) if parsed.get("address") else None
                         ),
                         website=str(website) if website else None,
-                        website_domain=(
-                            str(domain) if domain else None
-                        ),
+                        website_domain=(str(domain) if domain else None),
                         emails=list(parsed.get("emails") or []),
                         phones=list(parsed.get("phones") or []),
                         origins=[origin] if isinstance(origin, dict) else [],
@@ -367,7 +300,19 @@ class CompanySearchService:
             await repo.commit()
         return linked_new, updated
 
-    async def _add_stats(self, *, pages: int = 0, items: int = 0, errors: int = 0) -> None:
+    def register_pages(self, count: int = 1) -> None:
+        self._pages += count
+
+    def register_companies(self, count: int) -> None:
+        self._companies += count
+
+    async def add_stats(
+        self,
+        *,
+        pages: int = 0,
+        items: int = 0,
+        errors: int = 0,
+    ) -> None:
         if not (pages or items or errors):
             return
         async with self.session_factory() as session:
@@ -375,7 +320,7 @@ class CompanySearchService:
                 self.run_id, pages=pages, items=items, errors=errors
             )
 
-    async def _publish_progress(self, provider: str) -> None:
+    async def publish_progress(self, provider: str) -> None:
         try:
             await self.events.publish(
                 self.run_id,
@@ -390,7 +335,7 @@ class CompanySearchService:
         except Exception:
             logger.warning("Failed to publish progress for run %s", self.run_id)
 
-    async def _is_cancelled(self) -> bool:
+    async def is_cancelled(self) -> bool:
         try:
             if await self.redis.exists(cancel_key(self.run_id)):
                 return True
@@ -403,7 +348,7 @@ class CompanySearchService:
             logger.exception("DB cancel check failed for run %s", self.run_id)
             return False
 
-    async def _log(self, level: LogLevel | str, message: str) -> None:
+    async def log(self, level: LogLevel | str, message: str) -> None:
         level_value = level.value if isinstance(level, LogLevel) else str(level)
         message = message[:2000]
         try:
@@ -422,7 +367,7 @@ class CompanySearchService:
 
     async def _safe_log(self, level: LogLevel | str, message: str) -> None:
         try:
-            await self._log(level, message)
+            await self.log(level, message)
         except Exception:
             logger.exception("Logging failed for run %s", self.run_id)
 

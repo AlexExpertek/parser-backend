@@ -92,7 +92,7 @@ class RunService:
         return run
 
     async def cancel_run(self, run_id: int) -> CrawlRun | None:
-        run = await self.runs.request_cancel(run_id)
-        if run is not None and self.redis is not None:
+        run, accepted = await self.runs.request_cancel(run_id)
+        if run is not None and accepted and self.redis is not None:
             await self.redis.set(cancel_key(run_id), "1", ex=86400)
         return run

@@ -1,3 +1,4 @@
+from app.repositories.industries import IndustryRepository
 from app.repositories.items import ItemRepository
 from app.repositories.logs import LogRepository
 from app.repositories.pages import PageRepository
@@ -12,6 +13,7 @@ __all__ = [
     "SourceSessionRepository",
     "RunRepository",
     "PageRepository",
+    "IndustryRepository",
     "ItemRepository",
     "LogRepository",
 ]

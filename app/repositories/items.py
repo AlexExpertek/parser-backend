@@ -1,9 +1,10 @@
 from typing import Any
 
-from sqlalchemy import func, or_, select
+from sqlalchemy import false, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.db.models import Item, Source
+from app.db.models import Industry, Item, ItemIndustry, Source
+from app.repositories.industries import IndustryRepository
 
 
 class ItemRepository:
@@ -17,12 +18,19 @@ class ItemRepository:
         await self.session.flush()
         return items
 
-    def _filter_conditions(
+    async def bulk_add_industry_links(self, links: list[ItemIndustry]) -> None:
+        if not links:
+            return
+        self.session.add_all(links)
+        await self.session.flush()
+
+    async def _filter_conditions(
         self,
         *,
         run_id: int | None = None,
         source_id: int | None = None,
         q: str | None = None,
+        industry_id: int | None = None,
     ) -> list[Any]:
         conditions: list[Any] = []
         if run_id is not None:
@@ -40,6 +48,12 @@ class ItemRepository:
                     Item.url.ilike(pattern),
                 )
             )
+        if industry_id is not None:
+            subtree_ids = await IndustryRepository(self.session).subtree_ids(industry_id)
+            if subtree_ids:
+                conditions.append(Item.industries.any(Industry.id.in_(subtree_ids)))
+            else:
+                conditions.append(false())
         return conditions
 
     async def list_items(
@@ -48,10 +62,16 @@ class ItemRepository:
         run_id: int | None = None,
         source_id: int | None = None,
         q: str | None = None,
+        industry_id: int | None = None,
         limit: int = 50,
         offset: int = 0,
     ) -> tuple[list[Item], int]:
-        conditions = self._filter_conditions(run_id=run_id, source_id=source_id, q=q)
+        conditions = await self._filter_conditions(
+            run_id=run_id,
+            source_id=source_id,
+            q=q,
+            industry_id=industry_id,
+        )
 
         count_stmt = select(func.count()).select_from(Item).where(*conditions)
         total = (await self.session.execute(count_stmt)).scalar_one()
@@ -65,8 +85,14 @@ class ItemRepository:
         run_id: int | None = None,
         source_id: int | None = None,
         q: str | None = None,
+        industry_id: int | None = None,
     ) -> list[tuple[Item, str, str]]:
-        conditions = self._filter_conditions(run_id=run_id, source_id=source_id, q=q)
+        conditions = await self._filter_conditions(
+            run_id=run_id,
+            source_id=source_id,
+            q=q,
+            industry_id=industry_id,
+        )
         stmt = (
             select(Item, Source.key, Source.name)
             .join(Source, Item.source_id == Source.id)

@@ -90,15 +90,16 @@ class RunRepository:
         )
         await self.session.commit()
 
-    async def request_cancel(self, run_id: int) -> CrawlRun | None:
+    async def request_cancel(self, run_id: int) -> tuple[CrawlRun | None, bool]:
         run = await self.get(run_id)
         if run is None:
-            return None
+            return None, False
         if run.status in {RunStatus.QUEUED.value, RunStatus.RUNNING.value}:
             run.cancel_requested = True
             await self.session.commit()
             await self.session.refresh(run)
-        return run
+            return run, True
+        return run, False
 
     async def is_cancel_requested(self, run_id: int) -> bool:
         value = (

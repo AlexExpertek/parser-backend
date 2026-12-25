@@ -15,6 +15,7 @@ async def export_items(
     run_id: int | None = Query(None),
     source_id: int | None = Query(None),
     q: str | None = Query(None),
+    industry_id: int | None = Query(None),
     format: str = Query("csv", pattern="^(csv|xlsx)$"),
     session: AsyncSession = Depends(get_session),
     _: User = Depends(get_current_user),
@@ -24,6 +25,7 @@ async def export_items(
         run_id=run_id,
         source_id=source_id,
         q=q,
+        industry_id=industry_id,
     )
     return Response(
         content=payload,

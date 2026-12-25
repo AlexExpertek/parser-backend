@@ -1,4 +1,5 @@
 from app.db.models.company import Company
+from app.db.models.industry import Industry, ItemIndustry
 from app.db.models.item import Item
 from app.db.models.page import Page
 from app.db.models.run import CrawlRun
@@ -17,6 +18,8 @@ __all__ = [
     "CrawlRun",
     "RunCompany",
     "Company",
+    "Industry",
+    "ItemIndustry",
     "Page",
     "Item",
     "RunLog",

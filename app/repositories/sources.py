@@ -1,9 +1,30 @@
+from dataclasses import dataclass
+from typing import Any
+
 from sqlalchemy import exists, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.models import Item, Page, Source
 from app.parser.config import SourceConfig
-from app.schemas.source import SourceCreateRequest, SourceUpdateRequest
+
+
+@dataclass(slots=True)
+class SourceData:
+    key: str
+    name: str
+    base_url: str
+    start_urls: list[str]
+    mode: str
+    max_pages: int | None
+    max_depth: int | None
+    delay_seconds: float | None
+    obey_robots: bool
+    include_patterns: list[str]
+    exclude_patterns: list[str]
+    product_link_patterns: list[str]
+    selectors: dict[str, Any]
+    auth: dict[str, Any]
+    enabled: bool
 
 
 class SourceRepository:
@@ -27,9 +48,7 @@ class SourceRepository:
         )
         return list(result.scalars().all())
 
-    def _apply_payload(
-        self, source: Source, payload: SourceCreateRequest | SourceUpdateRequest
-    ) -> None:
+    def _apply_payload(self, source: Source, payload: SourceData) -> None:
         source.key = payload.key
         source.name = payload.name
         source.base_url = payload.base_url
@@ -46,7 +65,7 @@ class SourceRepository:
         source.auth = dict(payload.auth)
         source.enabled = payload.enabled
 
-    async def create(self, payload: SourceCreateRequest) -> Source:
+    async def create(self, payload: SourceData) -> Source:
         source = Source(key=payload.key)
         self._apply_payload(source, payload)
         self.session.add(source)
@@ -54,9 +73,7 @@ class SourceRepository:
         await self.session.refresh(source)
         return source
 
-    async def update(
-        self, source: Source, payload: SourceUpdateRequest | SourceCreateRequest
-    ) -> Source:
+    async def update(self, source: Source, payload: SourceData) -> Source:
         self._apply_payload(source, payload)
         await self.session.commit()
         await self.session.refresh(source)

@@ -78,17 +78,21 @@ async def _handle_commands(
         if action != "cancel":
             continue
         async with get_session_factory()() as session:
-            run = await RunRepository(session).request_cancel(run_id)
+            run, accepted = await RunRepository(session).request_cancel(run_id)
         if run is None:
             continue
-        await redis.set(cancel_key(run_id), "1", ex=86400)
+        if accepted:
+            await redis.set(cancel_key(run_id), "1", ex=86400)
         try:
             async with send_lock:
                 await websocket.send_json(
                     {
                         "type": "command",
                         "run_id": run_id,
-                        "data": {"action": "cancel", "status": "accepted"},
+                        "data": {
+                            "action": "cancel",
+                            "status": "accepted" if accepted else "rejected",
+                        },
                     }
                 )
         except Exception:

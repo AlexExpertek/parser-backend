@@ -32,6 +32,11 @@ class Settings(BaseSettings):
     checko_base_url: str = "https://api.checko.ru/v2"
     checko_daily_limit: int = 100
 
+    google_api_key: str | None = None
+    google_cse_cx: str | None = None
+    google_base_url: str = "https://www.googleapis.com/customsearch/v1"
+    google_daily_limit: int = 100
+
     max_concurrent_fetches: int = 5
     playwright_concurrency: int = 1
     request_timeout_seconds: float = 20.0

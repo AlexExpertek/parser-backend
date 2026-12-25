@@ -13,6 +13,7 @@ from app.services.checko import (
     parse_checko_company_details,
     website_domain,
 )
+from app.services.source_service import SourceService
 
 
 class CompanyNotFoundError(LookupError):
@@ -132,7 +133,7 @@ class CompanyService:
                 auth={},
                 enabled=True,
             )
-            source = await self.sources.create(payload)
+            source = await SourceService(self.session).create(payload)
 
         company.source_id = source.id
         await self.repo.commit()

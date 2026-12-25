@@ -11,7 +11,7 @@ import pytest
 from sqlalchemy import select
 
 from app.db.enums import RunStatus
-from app.db.models import CrawlRun, Item, Page, RunLog, Source
+from app.db.models import CrawlRun, Industry, Item, Page, RunLog, Source
 from app.parser.config import KeywordConfig, WeightedTerm
 from app.repositories.search_settings import SearchSettingsRepository
 from app.services.pipeline_service import PipelineService
@@ -181,11 +181,13 @@ async def test_pipeline_crawls_db_source_with_search_snapshot(
             trigger="manual",
             params={"search_config": snapshot.model_dump(mode="json")},
         )
-        session.add_all([source, disabled_source, run])
+        industry = Industry(name="Металлургия", keywords=["лента"])
+        session.add_all([source, disabled_source, run, industry])
         await session.commit()
         run_id = run.id
         source_id = source.id
         disabled_source_id = disabled_source.id
+        industry_id = industry.id
 
     pipeline = PipelineService(run_id, test_db.session_factory, fake_redis, test_db.settings)
     await pipeline.run()
@@ -227,6 +229,7 @@ async def test_pipeline_crawls_db_source_with_search_snapshot(
     assert any("тестовая" in keyword.lower() for keyword in item.keywords)
     assert item.score > 0
     assert item.description and "алюминиевого сплава" in item.description
+    assert [entry.id for entry in item.industries] == [industry_id]
 
     assert any(log.message == "Обход завершён" for log in logs)
     assert all(log.level != "error" for log in logs)

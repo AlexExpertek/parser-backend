@@ -2,7 +2,7 @@
 
 **Дата:** 25.12.2026  
 **Репозиторий:** `parser-backend` (ветка `feature/parser-mvp`)  
-**Статус:** backend и SPA-админка (`parser-frontend`, Vue 3 + Vite) интегрированы и работают с реальными PostgreSQL/Redis/ARQ. RAG, Битрикс24 и рассылка — следующие этапы.
+**Статус:** backend и SPA-админка (`parser-frontend`, Vue 3 + Vite) интегрированы и работают с реальными PostgreSQL/Redis/ARQ. Реализованы рассылки с имитацией отправки, роли `admin`/`superadmin`, refresh-token авторизация и мониторинг. RAG и реальная интеграция с Битрикс24 — следующие этапы.
 
 Документ является источником истины по требованиям, архитектуре и принятым решениям. `README.md` — краткая инструкция для быстрого старта.
 
@@ -24,8 +24,9 @@
 6. Рассылка/лиды планируются через Битрикс24 (CRM + REST API/webhook).
 
 **Текущий этап:** backend парсера (обход, извлечение, фильтрация/скоринг, PostgreSQL, Redis/ARQ,
-WebSocket, экспорт) + frontend-админка `parser-frontend` (Vue 3 + Vite, реальный API/WebSocket).
-RAG, Битрикс24, рассылка и планировщик в текущую реализацию не входят.
+WebSocket, экспорт, рассылки, роли, мониторинг) + frontend-админка `parser-frontend`
+(Vue 3 + Vite, реальный API/WebSocket). RAG, реальная интеграция с Битрикс24 и планировщик
+в текущую реализацию не входят.
 
 ### Ключевые продуктовые решения
 
@@ -53,7 +54,15 @@ RAG, Битрикс24, рассылка и планировщик в текущ�
 - Поля товара: наименование, артикул, e-mail, телефон, описание, характеристики, URL страницы,
   источник, ключевые слова, скоринг (взвешенные баллы).
 - Несколько e-mail/телефонов на странице: сохраняются все уникальные (в `emails`/`phones`), первые значения — также в `email`/`phone`.
-- Авторизация: один администратор `admin / admin` (значения из `.env`, создаётся при старте).
+- Авторизация: пользователи с ролями `admin` и `superadmin`. При старте из `.env` создаются
+  `admin / admin` (роль `admin`) и `superadmin / 0757` (роль `superadmin`); пароли хранятся как scrypt-хэш.
+  Access-JWT (1 сутки) передаётся в `Authorization: Bearer`; при входе с `remember=true` выдаётся
+  refresh-JWT (30 суток) в HttpOnly-cookie `pf_refresh_token`, обновление — `POST /auth/refresh`.
+- Рассылки: раздел «Рассылки» с черновиками и имитацией отправки; получатели — заглушечные контакты
+  Битрикс24 (3 контакта); в одной рассылке можно выбрать и товары, и компании одновременно;
+  удалять можно только черновики.
+- Доступ в UI: вкладка «Логи» в карточке задачи и страница «Мониторинг» доступны только роли
+  `superadmin`; на уровне backend API логов/мониторинга доступно любому аутентифицированному пользователю.
 - Запуск: ручной по API/кнопке; расписание — следующий этап.
 
 ---
@@ -73,17 +82,21 @@ RAG, Битрикс24, рассылка и планировщик в текущ�
 - Извлечение JSON-LD Product, HTML-фолбэк, CSS-селекторы для нетиповых сайтов.
 - Сессии источников (`source_sessions`) с шифрованием и форменной авторизацией через Playwright; загрузка/сохранение cookies для httpx и storage_state для браузера.
 - Экспорт CSV и XLSX.
+- Рассылки: таблицы `mailings`/`mailing_recipients`/`mailing_items`/`mailing_companies`/`mailing_logs`,
+  черновики, имитация отправки, снимки товаров и компаний, фильтры/сортировки, история.
+- Роли `admin`/`superadmin`, bootstrap обоих аккаунтов, refresh-JWT в HttpOnly-cookie, `/auth/refresh`, `/auth/logout`.
+- Мониторинг: `GET /monitoring/overview` (система, активные задачи, статистика, ошибки, объёмы, источники) и UI-страница для суперадмина.
 - Unit- и интеграционные тесты (pytest), `ruff`, `mypy`.
 
 ### Не входит
 
 - RAG/embeddings/LLM-генерация карточек товаров.
-- Интеграция с Битрикс24 (webhook, лиды, контакты, компании, сегменты).
-- E-mail-рассылка и генерация презентаций.
+- Реальная интеграция с Битрикс24 (webhook, лиды, контакты, компании, сегменты) и реальная e-mail-отправка рассылок (сейчас отправка имитируется).
+- Генерация презентаций и вложений рассылки.
 - Планировщик запусков по расписанию.
 - Frontend-репозиторий `parser-frontend` уже реализован отдельно (Vue 3 + Vite); изменения UI — в его репозитории.
-- Роли пользователей и полноценная модель прав.
-- Продакшен-инфраструктура (Docker для всех сервисов, HTTPS, мониторинг, бэкапы).
+- Полноценная модель прав и управление пользователями (есть только роли `admin`/`superadmin`; API рассылок/логов/мониторинга не разграничивает их на backend).
+- Продакшен-инфраструктура (Docker для всех сервисов, HTTPS, внешний мониторинг/алерты, бэкапы).
 
 ---
 
@@ -95,7 +108,10 @@ RAG, Битрикс24, рассылка и планировщик в текущ�
 4. **Смотрит результаты:** `GET /api/v1/items` или `/api/v1/runs/{id}/items` с фильтрами `run_id`, `source_id`, `q`, пагинацией.
 5. **Отменяет запуск** через `POST /api/v1/runs/{id}/cancel` или WebSocket-команду `{"action":"cancel"}`.
 6. **Выгружает результаты** в CSV/XLSX: `GET /api/v1/runs/{id}/export?format=csv|xlsx`.
-7. В будущем frontend открывает эти же API/WebSocket и показывает таблицу/логи/кнопку.
+7. **Создаёт рассылку** (`GET /mailings/recipients`, `POST /mailings`): выбирает получателей, товары и/или компании, сохраняет черновик или запускает имитацию отправки; редактирует и удаляет черновики, смотрит историю.
+8. **Суперадмин смотрит логи задачи** в её карточке (живые через WebSocket и историю через `GET /runs/{id}/logs`); обычный `admin` вкладку логов в UI не видит.
+9. **Суперадмин открывает мониторинг** (`GET /api/v1/monitoring/overview`): статус системы, очередь, активные задачи, статистика за 24 часа/7 дней, последние ошибки, объёмы данных и проблемные источники.
+10. Frontend открывает эти же API/WebSocket и показывает задачи, логи (только `superadmin`), рассылки, мониторинг (только `superadmin`) и остальные разделы.
 
 ---
 
@@ -181,7 +197,8 @@ RAG, Битрикс24, рассылка и планировщик в текущ�
 
 Товар сохраняется, только если найден хотя бы один результат правил 1–4. `keywords` в ответе/БД —
 список сработавших фраз/терминов/boost-терминов. `score` — взвешенные баллы (не процент),
-округляется до 4 знаков; фронтенд отображает его как баллы (`Скоринг, б.`).
+округляется до 4 знаков; значение остаётся в API и экспорте, но в UI не отображается
+(скрыто из списка товаров, карточки товара, выбора товаров для рассылки и предпросмотра настроек).
 
 ### 4.6. Дедупликация
 
@@ -195,6 +212,7 @@ RAG, Битрикс24, рассылка и планировщик в текущ�
 - Логи пишутся в `run_logs` и публикуются событием `log`.
 - События `progress` публикуются после каждого батча с ненулевыми изменениями; `stage` — старт/финиш источника; `status` — смена статуса; `result` — финальная сводка.
 - Логи ошибок/предупреждений по страницам сохраняются в `run_logs` (может быть много записей при массовых ошибках).
+- UI: вкладка «Логи» в карточке задачи отображается только роли `superadmin` (история из REST + live-события WebSocket); обычный `admin` вкладку не видит и запросов к `/runs/{id}/logs` не делает. На backend REST-эндпоинт логов и WebSocket-события логов не разграничены по роли — доступны любому аутентифицированному пользователю.
 
 ### 4.8. Экспорт
 
@@ -209,13 +227,23 @@ RAG, Битрикс24, рассылка и планировщик в текущ�
 
 ### 4.9. Авторизация и безопасность
 
-- Один админ создаётся при старте из `ADMIN_USERNAME`/`ADMIN_PASSWORD`, пароль хранится как `scrypt`-хэш (`hashlib.scrypt`, соль 16 байт).
-- JWT: HS256, `sub=username`, срок `ACCESS_TOKEN_EXPIRE_MINUTES=1440` (24 ч), секрет `JWT_SECRET`.
-- REST: `Authorization: Bearer <token>`.
-- WebSocket: JWT в query `?token=` или заголовок `Authorization: Bearer`; невалидный токен → close code 4401, отсутствие запуска → 4404.
-- Публичные эндпоинты: `/api/v1/health`, `/api/v1/health/ready`, `/api/v1/auth/login`.
-- CORS: `CORS_ORIGINS` (по умолчанию `http://localhost:5173`).
-- Значения по умолчанию `admin/admin` и dev-JWT допустимы только для локального запуска; перед продакшеном обязательна замена.
+- Пользователи и роли: таблица `users` содержит поле `role` (`admin` / `superadmin`, по умолчанию `admin`). При старте `bootstrap_users` создаёт из `.env`:
+  - `ADMIN_USERNAME`/`ADMIN_PASSWORD` (по умолчанию `admin / admin`) с ролью `admin`;
+  - `SUPERADMIN_USERNAME`/`SUPERADMIN_PASSWORD` (по умолчанию `superadmin / 0757`) с ролью `superadmin`.
+  Если пользователь уже есть, пароль не перезаписывается; существующему `superadmin` роль приводится к `superadmin`.
+  Пароли хранятся как `scrypt`-хэш (`hashlib.scrypt`, соль 16 байт).
+- Access-JWT: HS256, `sub=username`, `type=access`, срок `ACCESS_TOKEN_EXPIRE_MINUTES=1440` (24 ч), секрет `JWT_SECRET`. Передаётся в `Authorization: Bearer <token>`; WebSocket — в query `?token=` или заголовке `Authorization: Bearer`.
+- Refresh-JWT: HS256, `sub=username`, `type=refresh`, `jti`, срок `REFRESH_TOKEN_EXPIRE_DAYS=30`; подписывается тем же `JWT_SECRET`; `decode_access_token` отклоняет токены с `type != access`, `decode_refresh_token` принимает только `type=refresh`.
+- `POST /auth/login` принимает `{username, password, remember?: bool}`. При `remember=true` в ответе выставляется HttpOnly-cookie `pf_refresh_token` (`path=/api/v1/auth`, `SameSite` из `REFRESH_COOKIE_SAMESITE` (по умолчанию `lax`), `Secure` из `REFRESH_COOKIE_SECURE` (по умолчанию `false` для локального HTTP), `Max-Age` = `REFRESH_TOKEN_EXPIRE_DAYS`); при `remember=false` cookie удаляется.
+- `POST /auth/refresh` читает refresh-cookie, проверяет подпись/тип/срок и активность пользователя, выдаёт новый access-token и перевыставляет refresh-cookie (скользящий срок), иначе `401`.
+- `POST /auth/logout` (без обязательной авторизации) удаляет refresh-cookie, `204`.
+- `GET /auth/me` возвращает `{id, username, role}`.
+- Ограничений ролей на backend API нет: `get_current_user` проверяет только валидность access-token и активность пользователя. Роли используются в UI: вкладка «Логи» в карточке задачи и страница «Мониторинг» доступны только `superadmin`; маршрут `/monitoring` и пункт меню скрыты для `admin`.
+- Refresh-токены stateless: отдельного blacklist/ротации с отзывом на сервере нет; отзыв происходит удалением cookie (logout/истечение срока) или сменой `JWT_SECRET`.
+- WebSocket: невалидный токен → close code 4401, отсутствие запуска → 4404; при подключении snapshot содержит логи для любого аутентифицированного пользователя.
+- Публичные эндпоинты: `/api/v1/health`, `/api/v1/health/ready`, `/api/v1/auth/login`, `/api/v1/auth/refresh`, `/api/v1/auth/logout`.
+- CORS: `CORS_ORIGINS` (по умолчанию `http://localhost:5173`), `allow_credentials=true` (нужно для refresh-cookie).
+- Значения по умолчанию (`admin/admin`, `superadmin/0757`, dev-JWT) допустимы только для локального запуска; перед продакшеном обязательна замена.
 
 ### 4.10. Сессии источников
 
@@ -247,6 +275,38 @@ RAG, Битрикс24, рассылка и планировщик в текущ�
 - **Фильтрация:** `GET /api/v1/items`, `GET /api/v1/runs/{id}/items`, `GET /api/v1/items/export` поддерживают `industry_id` — возвращаются товары выбранной сферы и всех её дочерних сфер (рекурсивный обход дерева). Несуществующий `industry_id` даёт пустую выдачу.
 - Аутентификация: все эндпоинты `/industries`, изменение сфер товара и фильтры защищены JWT, как и остальные административные API.
 
+### 4.12. Рассылки
+
+- Получатели — имитация списка контактов Битрикс24: backend возвращает 3 заглушечных контакта (`GET /mailings/recipients`); справочник контактов в UI не ведётся.
+- Рассылка может содержать **товары и/или компании одновременно**: `item_ids` и `company_ids` независимы и оба необязательны (текстовая рассылка тоже допустима); поле `content_type` удалено миграцией `0009_drop_mailing_content_type`.
+- При сохранении товары и компании фиксируются снимками в `mailing_items` (имя, артикул, URL, характеристики) и `mailing_companies` (название, ИНН, сайт, регион, e-mail, телефоны); FK на исходные записи — `ON DELETE SET NULL`, снимки сохраняются.
+- Поля рассылки: `title` (обязательно), `subject` (обязательно), `body` (опционально), `action` (`draft` | `send`), `recipient_ids`, `item_ids`, `company_ids`. Для `action=send` требуется хотя бы один получатель; неизвестные ID получателей/товаров/компаний → `422`.
+- Создание: статус `draft`; при `action=send` выполняется мгновенная имитация отправки: получатели получают статус `sent`, рассылка — `completed`, пишется запись в `mailing_logs` (ошибок доставки нет). Поля `recipients_count`, `sent_count`, `error_count`, `error_message`, `started_at`, `finished_at` заполняются в БД.
+- Редактировать и удалять можно только черновики (`status=draft`); для отправленной/завершённой рассылки `PUT`/`DELETE` возвращают `409`.
+- Список `GET /mailings` поддерживает фильтры `q` (по названию/теме), `status`, `content` (`products` | `companies` | `both`), `created_by`, `date_from`, `date_to`, сортировку `sort_by` (`created_at`, `id`, `title`, `status`, `created_by`, `sent_count`, `recipients_count`) и `sort_order` (`asc`/`desc`), пагинацию `limit`/`offset`.
+- Список в UI показывает контент как «Товары: N · Компании: M» (или «—»), статусы — «Черновик» / «Отправлено»; карточка `/mailings/:id` показывает получателей, счётчики, товары, компании и логи.
+
+### 4.13. Роли и доступ
+
+- Роль хранится в `users.role` (`admin` / `superadmin`); миграция `0010_add_user_role` проставляет существующим пользователям `admin`.
+- При старте создаются оба аккаунта из `.env`: `admin / admin` (роль `admin`) и `superadmin / 0757` (роль `superadmin`); `GET /auth/me` отдаёт `role`.
+- Разграничение реализовано только в UI:
+  - вкладка «Логи» в карточке задачи и запрос `GET /runs/{id}/logs` с фронтенда — только для `superadmin`; обычный `admin` видит вместо вкладок блок результатов (товары/компании) и логов не запрашивает;
+  - пункт меню «Мониторинг» (в самом низу меню) и маршрут `/monitoring` — только для `superadmin`; при прямом переходе `admin` перенаправляется на `/tasks`.
+- Backend API логов, рассылок и мониторинга доступны любому аутентифицированному пользователю (проверка только `get_current_user`); ограничений по роли на backend нет.
+
+### 4.14. Мониторинг
+
+- `GET /api/v1/monitoring/overview` (требует JWT; UI-страница `/monitoring` только для `superadmin`) возвращает одним запросом `MonitoringOverviewResponse`:
+  - `generated_at`;
+  - `system`: `status` (`ok` / `degraded`), `checks` по `api`, `database` (`SELECT 1`), `redis` (`PING`), `worker`, а также `queue_size` (`ZCARD arq:queue`). Статус worker определяется по ключу `arq:queue:health-check` (ARQ worker пишет его с `health_check_interval=30` секунд, TTL 31 секунда; в `detail` — строка `j_complete/j_failed/j_retried/j_ongoing/queued`);
+  - `active_tasks`: до 50 задач в статусах `queued`/`running` с прогрессом, `last_log_at` и флагом `stale` (`running`, если с последнего лога/старта/создания прошло больше 15 минут);
+  - `stats_24h` и `stats_7d`: агрегаты по `crawl_runs.created_at` за период — `runs_total`, `runs_completed`, `runs_failed`, `runs_cancelled`, `runs_active`, `pages_processed`, `items_found`, `errors_count`, `avg_duration_seconds` (среднее по завершённым запускам);
+  - `recent_errors`: последние 30 записей `run_logs` с уровнями `warning`/`error` (новые первыми);
+  - `volumes`: товары и компании всего/за 24ч/за 7д; рассылки всего/черновики/отправленные/с ошибками (`error_count > 0`);
+  - `sources`: всего/включено и до 10 включённых источников без новых товаров за 7 дней (`without_items_7d`) с `items_total` и `last_item_at`.
+- UI страницы мониторинга не имеет автообновления: данные обновляются кнопкой «Обновить».
+
 ---
 
 ## 5. Архитектура
@@ -271,11 +331,11 @@ Application: AuthService, RunService, PipelineService, EventBus, ExportService
 
 - **`app/api`** — тонкие роутеры, зависимости (`get_current_user`, сессия БД, Redis, ARQ pool).
 - **`app/ws`** — WebSocket-роутер, snapshot, подписка на Redis Pub/Sub, обработка команд, forward событий.
-- **`app/services`** — бизнес-логика и оркестрация. `CompanySearchService` оркестрирует провайдеров компаний через реестр `company_providers.py` (`CheckoProvider`, `CatalogProvider` для ProductCenter/Производитель.рф, `GoogleProvider`); общие функции разбора карточек сайтов и HTTP-клиент — в `site_parsing.py`; `IndustryService` отвечает за дерево сфер, ручную привязку и батч-пересчёт товаров; `ExportService` — CSV/XLSX с экранированием формул.
+- **`app/services`** — бизнес-логика и оркестрация. `CompanySearchService` оркестрирует провайдеров компаний через реестр `company_providers.py` (`CheckoProvider`, `CatalogProvider` для ProductCenter/Производитель.рф, `GoogleProvider`); общие функции разбора карточек сайтов и HTTP-клиент — в `site_parsing.py`; `IndustryService` отвечает за дерево сфер, ручную привязку и батч-пересчёт товаров; `ExportService` — CSV/XLSX с экранированием формул; `MailingService` — рассылки (получатели-заглушки, снимки товаров/компаний, валидация, имитация отправки); `MonitoringService` — сводка состояния системы и парсера для `/monitoring/overview`.
 - **`app/parser`** — независимый доменный слой парсинга.
 - **`app/repositories`** — доступ к данным.
 - **`app/db`** — engine/session (async SQLAlchemy + asyncpg), ORM-модели, enums.
-- **`app/tasks`** — ARQ worker и задача `run_parser_job`.
+- **`app/tasks`** — ARQ worker (`run_parser_job`, `run_company_search_job`), health-check (`health_check_interval=30`).
 - **`app/core`** — настройки, JWT/пароли, логирование, очередь Redis, исключения.
 
 ### Поток задачи
@@ -292,7 +352,7 @@ Application: AuthService, RunService, PipelineService, EventBus, ExportService
 - PostgreSQL используется с самого начала (не SQLite).
 - Redis + ARQ используются для очереди и событий; Redis не является хранилищем данных.
 - Сейчас в Docker работают только PostgreSQL и Redis; API и worker запускаются локально на Windows. Позже всё переносится в общий Docker Compose без изменения кода.
-- `worker`: `max_jobs=2`, `job_timeout=4 часа`, `keep_result=3600`.
+- `worker`: `max_jobs=2`, `job_timeout=4 часа`, `keep_result=3600`, `health_check_interval=30` (ключ `arq:queue:health-check` с TTL 31 с используется мониторингом).
 - `arq` RedisSettings строятся из `REDIS_URL`; адреса localhost заменены на `127.0.0.1` из-за таймаутов подключения к IPv6 localhost на Windows.
 
 ---
@@ -300,7 +360,7 @@ Application: AuthService, RunService, PipelineService, EventBus, ExportService
 ## 6. Модель данных PostgreSQL
 
 ### `users`
-`id`, `username` (unique), `password_hash`, `is_active`, `created_at`.
+`id`, `username` (unique), `password_hash`, `role` (`String(20)`, default `'admin'`, значения `admin` / `superadmin`), `is_active`, `created_at`.
 
 ### `sources`
 `id`, `key` (unique), `name`, `base_url`, `start_urls` JSONB, `mode`, `max_pages`, `max_depth`, `delay_seconds`, `obey_robots`, `include_patterns` JSONB, `exclude_patterns` JSONB, `product_link_patterns` JSONB, `selectors` JSONB, `enabled`, `created_at`, `updated_at`.
@@ -333,6 +393,21 @@ Application: AuthService, RunService, PipelineService, EventBus, ExportService
 ### `run_logs`
 `id`, `run_id` FK CASCADE, `level`, `message`, `created_at`.
 
+### `mailings`
+`id`, `title`, `subject`, `body`, `status` (`draft` | `completed`), `created_by`, `created_at`, `updated_at`, `started_at`, `finished_at`, `recipients_count`, `sent_count`, `error_count`, `error_message`. Поле `content_type` удалено миграцией `0009_drop_mailing_content_type` — товары и компании могут быть в одной рассылке.
+
+### `mailing_recipients`
+`id`, `mailing_id` FK CASCADE, `bitrix_id`, `name`, `email`, `department`, `status` (`pending` | `sent` | `error`), `error`, `sent_at`, `created_at`.
+
+### `mailing_items`
+`id`, `mailing_id` FK CASCADE, `item_id` FK `items.id` SET NULL, `position`, `name`, `article`, `url`, `characteristics` JSONB, `created_at`.
+
+### `mailing_companies`
+`id`, `mailing_id` FK CASCADE, `company_id` FK `companies.id` SET NULL, `position`, `name`, `inn`, `website`, `region`, `emails` JSONB, `phones` JSONB, `created_at`.
+
+### `mailing_logs`
+`id`, `mailing_id` FK CASCADE, `level`, `message`, `created_at`.
+
 ### `source_sessions`
 `id`, `source_id` FK CASCADE unique, `payload_encrypted` (зашифрованный JSON: `storage_state`, `http_cookies`), `status`, `expires_at`, `created_at`, `updated_at`.
 
@@ -355,13 +430,15 @@ Application: AuthService, RunService, PipelineService, EventBus, ExportService
 |---|---|---|
 | GET | `/health` | `{status, app, version}` |
 | GET | `/health/ready` | Проверка `SELECT 1` в PostgreSQL и `PING` Redis; 200 или 503 |
-| POST | `/auth/login` | `{username, password}` → `{access_token, token_type}`; 401 при ошибке |
-| GET | `/auth/me` | `{id, username}` |
+| POST | `/auth/login` | `{username, password, remember?: bool}` → `{access_token, token_type}`; при `remember=true` ставит HttpOnly-cookie `pf_refresh_token`, при `false` удаляет cookie; 401 при ошибке |
+| POST | `/auth/refresh` | Читает refresh-cookie, проверяет refresh-JWT и активность пользователя → новый `access_token` + перевыставленная refresh-cookie; 401 если cookie нет/невалидна |
+| POST | `/auth/logout` | Удаляет refresh-cookie; 204 |
+| GET | `/auth/me` | `{id, username, role}` (`role`: `admin` / `superadmin`) |
 | POST | `/runs` | Создать задачу; для обхода — `{"source_keys": [...], "search_config": {...}}`, для поиска компаний — `{"kind": "company_search", "company_search": {"providers": ["checko", "productcenter", "proizvoditel_rf", "google"], "okved_codes": [...], "keywords": [...], "regions": ["77"], "active_only": true}}`; 201 `RunResponse`; 503 если очередь недоступна |
 | GET | `/runs?limit&offset` | `{items: RunResponse[], total, limit, offset}` |
 | GET | `/runs/{id}` | `RunResponse` или 404 |
 | POST | `/runs/{id}/cancel` | Выставляет `cancel_requested` и Redis-ключ отмены только для `queued`/`running`; для завершённых задач возвращает запуск без изменений; возвращает запуск |
-| GET | `/runs/{id}/logs?limit` | Логи запуска (последние N, в хронологическом порядке) |
+| GET | `/runs/{id}/logs?limit` | Логи запуска (последние N, в хронологическом порядке); доступны любому аутентифицированному пользователю, в UI вкладку видит только `superadmin` |
 | GET | `/items?run_id&source_id&q&industry_id&limit&offset` | Товары; `q` ищет по name/description/article/email/url (ILIKE); `industry_id` фильтрует по сфере и всем её дочерним сферам |
 | GET | `/runs/{id}/items?source_id&q&industry_id&limit&offset` | Товары запуска; 404 если запуска нет |
 | PUT | `/items/{id}/industries` | Заменить сферы товара вручную (`{industry_ids: int[]}`); выставляет `industries_manual=true`; 200 `ItemResponse`; 404 если товара нет; 422 при неизвестных сферах |
@@ -386,8 +463,15 @@ Application: AuthService, RunService, PipelineService, EventBus, ExportService
 | GET | `/search-settings/history?limit&offset` | `{items: SearchSettingsResponse[], total}` — все версии (limit 1–200) |
 | POST | `/search-settings/{version}/restore` | Создать новую версию на основе указанной; 404 если версии нет |
 | POST | `/search-settings/preview` | `{name, description, characteristics, config?}` → `{keywords, score, matched}` без сохранения (config — для проверки несохранённых настроек) |
+| GET | `/monitoring/overview` | Сводка мониторинга: `generated_at`, `system`, `active_tasks`, `stats_24h`, `stats_7d`, `recent_errors`, `volumes`, `sources` (см. 4.14) |
+| GET | `/mailings/recipients` | 3 заглушечных контакта Битрикс24 для выбора получателей |
+| GET | `/mailings?q&status&content&created_by&date_from&date_to&sort_by&sort_order&limit&offset` | Список рассылок (`content`: `products` / `companies` / `both`); `{items, total, limit, offset}` |
+| POST | `/mailings` | Создать рассылку: `{title, subject, body?, recipient_ids, item_ids, company_ids, action: "draft" \| "send"}`; 201 `MailingDetailResponse`; 422 при ошибках валидации/неизвестных ID |
+| GET | `/mailings/{id}` | Карточка рассылки с получателями, товарами, компаниями и логами; 404 если нет |
+| PUT | `/mailings/{id}` | Полное обновление рассылки теми же полями; только для черновика (`draft`), иначе 409; 404/422 |
+| DELETE | `/mailings/{id}` | Удалить черновик; 204; 404 если нет; 409 если рассылка не черновик |
 
-Ограничения пагинации: `limit` для `/runs` 1–100, для items 1–500, offset ≥ 0, логи 1–1000.
+Ограничения пагинации: `limit` для `/runs` 1–100, для items 1–500, для рассылок 1–100, offset ≥ 0, логи 1–1000.
 
 `RunResponse`: `id, kind, status, trigger, cancel_requested, pages_processed, items_found, errors_count, error_message, params, created_at, started_at, finished_at`.
 
@@ -400,6 +484,8 @@ Application: AuthService, RunService, PipelineService, EventBus, ExportService
 `IndustryCreateRequest` / `IndustryUpdateRequest`: `name` (1–255), `parent_id` (int | null), `description` (string | null; пустая строка нормализуется в null), `keywords` (список строк; trim, пустые отбрасываются, дубликаты без учёта регистра удаляются).
 `ItemIndustriesUpdateRequest`: `industry_ids` (список int; дубликаты игнорируются; `[]` очищает ручной набор сфер).
 `CompanySearchParams`: `providers` (`checko` / `productcenter` / `proizvoditel_rf` / `google`, минимум 1), `okved_codes` (обязательны при выбранном Checko), `keywords` (обязательны при выбранных ProductCenter/Производитель.рф/Google; передаются как есть, без автоматического маппинга по ОКВЭД), `regions` (список двухзначных кодов регионов; пусто — вся Россия; Checko делает отдельный запрос на каждый код ОКВЭД × регион), `active_only`.
+`MailingResponse`: `id, title, subject, body, status, created_by, created_at, updated_at, started_at, finished_at, recipients_count, sent_count, error_count, error_message, items_count, companies_count`; `MailingDetailResponse` добавляет `recipients`, `items`, `companies`, `logs`. `MailingCreateRequest`: `title` (1–255), `subject` (1–500), `body`, `recipient_ids`, `item_ids`, `company_ids`, `action` (`send`/`draft`); дубликаты ID удаляются.
+`MonitoringOverviewResponse`: `generated_at`, `system {status, checks[{key,name,status,detail}], queue_size}`, `active_tasks`, `stats_24h`, `stats_7d`, `recent_errors`, `volumes`, `sources` (см. 4.14).
 
 Swagger UI: `/docs`, ReDoc: `/redoc`, OpenAPI: `/openapi.json`.
 
@@ -447,7 +533,12 @@ Swagger UI: `/docs`, ReDoc: `/redoc`, OpenAPI: `/openapi.json`.
 | `JWT_SECRET` | dev-секрет (заменить в продакшене) |
 | `JWT_ALGORITHM` | HS256 |
 | `ACCESS_TOKEN_EXPIRE_MINUTES` | 1440 |
-| `ADMIN_USERNAME` / `ADMIN_PASSWORD` | admin / admin |
+| `REFRESH_TOKEN_EXPIRE_DAYS` | 30 |
+| `REFRESH_COOKIE_NAME` | `pf_refresh_token` (path `/api/v1/auth`) |
+| `REFRESH_COOKIE_SECURE` | `false` (для HTTPS/продакшена — `true`) |
+| `REFRESH_COOKIE_SAMESITE` | `lax` (`strict` / `none`; для cross-site нужен `none` + `secure=true`) |
+| `ADMIN_USERNAME` / `ADMIN_PASSWORD` | admin / admin (роль `admin`) |
+| `SUPERADMIN_USERNAME` / `SUPERADMIN_PASSWORD` | superadmin / 0757 (роль `superadmin`) |
 | `SESSION_ENCRYPTION_KEY` | ключ шифрования сессий (dev-значение заменить в продакшене) |
 | `SESSION_DEFAULT_TTL_MINUTES` | 1440 |
 | `SOURCES_CONFIG_PATH` | config/sources.yaml |
@@ -570,7 +661,7 @@ uv run playwright install chromium   # один раз, при необходи�
 
 - `/api/v1/health`, `/api/v1/health/ready`
 - Swagger `/docs`
-- `alembic upgrade head` создаёт таблицы начальной миграцией `0001_initial`.
+- `alembic upgrade head` применяет миграции `0001_initial` … `0010_add_user_role` (включая `0007_mailings`, `0008_mailing_companies`, `0009_drop_mailing_content_type`, `0010_add_user_role`).
 
 ---
 
@@ -596,7 +687,8 @@ uv run playwright install chromium   # один раз, при необходи�
 
 - отдельная временная схема PostgreSQL (имя уникально на тест, создаётся из `Base.metadata`, удаляется `DROP SCHEMA ... CASCADE`; схема `public` и рабочие данные не затрагиваются);
 - зависимости `get_session`, `get_settings`, `get_redis`, `get_arq_pool` переопределяются; Redis и ARQ-очередь — фейки (без реального worker и Redis);
-- авторизация: `POST /auth/login` (200/401), `/auth/me`, доступ без токена/с неверным токеном → 401;
+- авторизация: `POST /auth/login` (200/401), `/auth/me` (возвращает `role`), доступ без токена/с неверным токеном → 401;
+- рассылки: создание/список/карточка/обновление/удаление, фильтры и сортировки, снимки товаров и компаний одновременно, валидация получателей/ID, редактирование и удаление только черновиков, имитация отправки (`completed`);
 - источники: `POST /sources` (201, дубликат `key` → 409, невалидный payload → 422), `GET /sources`, `GET /sources/{id}`, `PUT /sources/{id}`, `DELETE /sources/{id}` (204); удаление источника с существующими `pages`/`items` → 409 (защита истории);
 - настройки поиска: seed v1 при `GET /search-settings`, `PUT` создаёт новую активную версию, `GET /history` содержит все версии, `POST /{version}/restore` создаёт новую версию, `POST /preview` возвращает совпадение/скоринг, пустые правила → 422; все эндпоинты защищены JWT;
 - запуски: `POST /runs` (201, задача помещается в фейковый ARQ pool, в `params` сохраняются `search_config` и версия словаря), `GET /runs`, `GET /runs/{id}`, `POST /runs/{id}/cancel` (в т.ч. отмена завершённой задачи не выставляет Redis-ключ);
@@ -620,7 +712,7 @@ uv run playwright install chromium   # один раз, при необходи�
 
 ### Запуск проверок
 
-- `uv run pytest -q` — требует PostgreSQL из `.env` для интеграционных тестов (всего 71 тест); unit-тесты можно запустить отдельно `uv run pytest -q -m "not integration"`;
+- `uv run pytest -q` — требует PostgreSQL из `.env` для интеграционных тестов (всего 74 теста); unit-тесты можно запустить отдельно `uv run pytest -q -m "not integration"`;
 - `uv run ruff check .`;
 - `uv run mypy app` (strict-ish настройки, `ignore_missing_imports=true`).
 
@@ -647,9 +739,12 @@ E2E-тесты в браузере и CI пока вне текущего эта
 - **Сферы (отрасли):** дерево `industries` (`name`, `description`, `keywords`, `parent_id`; без `sort_order`), связь many-to-many `item_industries` с флагом `is_manual`, ручное назначение (`PUT /items/{id}/industries`, `items.industries_manual`) и автоклассификация по `keywords` (pymorphy3); пересчёт существующих товаров батчами по 500 с diff-обновлением связей и advisory-lock, запускается при создании/изменении/удалении сфер с ключевыми словами. Привязка компаний к сферам пока не реализована.
 - **Четвёртый провайдер компаний — Google Custom Search JSON API:** провайдер `google`, запросы `<слово> производитель`, лимит 100 запросов/сутки (Redis `google:requests:YYYY-MM-DD`), парсинг сайтов из выдачи; провайдеры вынесены в реестр `company_providers.py`, общие парсеры карточек — `site_parsing.py`.
 - **Надёжность/безопасность:** advisory-lock для версий `search_settings` и пересчёта сфер, отмена завершённых задач отклоняется без установки Redis-ключа, экспорт защищён от formula injection, дедупликация компаний по названию учитывает ICU-коллацию для кириллицы.
-- **Скоринг — взвешенные баллы, не процент:** фронтенд отображает `score` как баллы (`Скоринг, б.`).
+- **Скоринг — взвешенные баллы, не процент:** `score` остаётся в API и экспорте, но в UI скрыт (удалён из таблиц товаров, карточки товара, выбора товаров для рассылки и предпросмотра настроек поиска).
 - **Настройки поиска (глобальные + per-run):** добавлена таблица `search_settings` (версии, активная версия, автор, комментарий), API `GET/PUT /search-settings`, `/history`, `/{version}/restore`, `/preview`; `POST /runs` принимает `search_config` (снимок для конкретного запуска), глобальный снимок также сохраняется в `crawl_runs.params["search_config"]`; воркер использует снимок.
-- **Только админ:** все `/search-settings` защищены JWT (`get_current_user`), ролей пока нет.
+- **JWT и роли:** все административные эндпоинты защищены JWT (`get_current_user`); добавлены роли `admin`/`superadmin` (миграция `0010_add_user_role`), аккаунты `admin/admin` и `superadmin/0757`. На backend разграничения прав по ролям нет; роли используются в UI (логи в карточке задачи и страница мониторинга — только `superadmin`).
+- **Refresh-token авторизация:** при входе с `remember=true` выдаётся refresh-JWT (30 суток) в HttpOnly-cookie `pf_refresh_token`; `POST /auth/refresh` обновляет access-token и cookie, `POST /auth/logout` удаляет cookie. Пароль в `localStorage` не хранится (старый ключ `pf_remembered_login` очищается на frontend).
+- **Рассылки:** добавлены таблицы `mailings`, `mailing_recipients`, `mailing_items`, `mailing_companies`, `mailing_logs` (миграции `0007`–`0009`); получатели — 3 заглушечных контакта Битрикс24; в одной рассылке допустимы и товары, и компании одновременно (`content_type` удалён); отправка имитируется (статус `completed`), редактировать/удалять можно только черновики.
+- **Мониторинг:** `GET /monitoring/overview` и UI-страница `/monitoring` только для `superadmin` (без автообновления); worker публикует health-check `arq:queue:health-check` раз в 30 секунд.
 - **История версий:** да, лёгкая (снимки конфига с версией/автором/комментарием и восстановлением), без сложного diff.
 - **Ветка:** `feature/parser-mvp`; push — только по явной команде пользователя.
 - **PostgreSQL сразу**, не SQLite: PostgreSQL 18 в Docker, но из-за задержки с WSL2 тестировали на временном локальном кластере PostgreSQL 18 на порту 5433.
@@ -661,20 +756,23 @@ E2E-тесты в браузере и CI пока вне текущего эта
 - **localhost → 127.0.0.1:** на Windows подключения к `localhost` зависали/таймаутили на IPv6; в `DATABASE_URL` и `REDIS_URL` используется `127.0.0.1`.
 - **`auto`-режим** определяет JS-рендеринг по эвристикам и запоминает browser-host на время запуска.
 - **Парсер — доменный слой без зависимостей от FastAPI/БД**; всё взаимодействие через интерфейсы/repositories.
-- **RAG, Битрикс24, рассылка, планировщик** сознательно отложены; архитектура под них оставляет точки расширения (`services`, задачи ARQ, новые таблицы/модули).
+- **RAG, реальная интеграция с Битрикс24, реальная отправка рассылок, планировщик** сознательно отложены; архитектура под них оставляет точки расширения (`services`, задачи ARQ, новые таблицы/модули).
 - **Из реальных источников ChemPort.Ru дал релевантные товары/новости**; остальные требуют настройки селекторов/стартовых страниц или большего лимита страниц. Текущий HTML-фолбэк может выдавать новостные/информационные страницы как «товар» — для точности нужны адаптеры/селекторы.
 - **Баг generic-экстрактора:** при наличии `meta description` описание игнорировало видимый текст, из-за чего ключевые слова в теле страницы не находились. Исправлено: meta/og description + видимый текст до 5000 символов; добавлен тест.
-- Текущая проверка качества поиска: для алюминиевых источников нужны селекторы карточек товаров; для компаний по ОКВЭД 23.20 уже работают каталоги ProductCenter/Производитель.рф (15 компаний в задаче #16) и Checko после добавления `CHECKO_API_KEY`. Карточка задачи во frontend показывает результаты без раздела логов.
+- Текущая проверка качества поиска: для алюминиевых источников нужны селекторы карточек товаров; для компаний по ОКВЭД 23.20 уже работают каталоги ProductCenter/Производитель.рф (15 компаний в задаче #16) и Checko после добавления `CHECKO_API_KEY`. В карточке задачи во frontend вкладка «Логи» доступна только `superadmin`; обычный `admin` видит только результаты («Компании»/«Товары задачи»).
 
 ### Текущее состояние на 25.12.2026
 
-- Backend и SPA-админка `parser-frontend` (Vue 3 + Vite) реализованы и интегрированы; frontend использует реальные JWT-авторизацию, REST API, WebSocket и экспорт.
+- Backend и SPA-админка `parser-frontend` (Vue 3 + Vite) реализованы и интегрированы; frontend использует реальную JWT/refresh-авторизацию, REST API, WebSocket и экспорт.
 - Локально запущены PostgreSQL 18 (:5433), Redis (:6379), uvicorn API (:8000) и ARQ worker; health/ready — ok.
-- Применены миграции `0001`–`0006` (`0005_industries`, `0006_industry_manual_flags`); источники управляются через UI (CRUD), добавлены алюминиевые источники (Метапром, КУМЗ, РУСАЛ, Металлсервис, РЕАЛИТ, Алюмет).
+- Применены миграции `0001`–`0010` (`0005_industries`, `0006_industry_manual_flags`, `0007_mailings`, `0008_mailing_companies`, `0009_drop_mailing_content_type`, `0010_add_user_role`); источники управляются через UI (CRUD), добавлены алюминиевые источники (Метапром, КУМЗ, РУСАЛ, Металлсервис, РЕАЛИТ, Алюмет).
 - Реализованы сферы (отрасли): дерево, `keywords`, автоклассификация товаров при парсинге и пересчёт существующих товаров, ручная привязка в карточке товара, фильтр товаров/экспорта по сфере с подкатегориями, колонка «Сферы» в экспорте. В локальной БД сфера «алюминий» после пересчёта содержит 50 товаров.
 - Поиск компаний (`kind=company_search`) поддерживает четырёх провайдеров: Checko API (по ОКВЭД и регионам, лимит 100 запросов/сутки), ProductCenter и Производитель.рф (sitemap + карточки по ключевым словам), Google Custom Search JSON API (по ключевым словам, лимит 100 запросов/сутки; для работы нужны `GOOGLE_API_KEY` и `GOOGLE_CSE_CX`). Ошибка одного провайдера логируется и не останавливает остальных.
-- Контакты и сайт компании догружаются из Checko по кнопке (`/company`, 1 запрос), из сайта компании создаётся источник парсера; карточка задачи показывает «Компании»/«Товары задачи» без раздела логов (логи остаются в API/БД).
-- `ruff`, `mypy`, `pytest` проходят: **71 тест** (unit + интеграционные: API на тестовой схеме PostgreSQL, Pipeline на локальном HTTP-стенде, компании/Checko/каталоги/Google, сферы, экспорт, конкурентные операции).
+- Контакты и сайт компании догружаются из Checko по кнопке (`/company`, 1 запрос), из сайта компании создаётся источник парсера.
+- Реализованы рассылки: черновики и имитация отправки, 3 заглушечных получателя Битрикс24, товары и компании в одной рассылке, фильтры/сортировки, отдельная страница карточки; удаление и редактирование только черновиков.
+- Добавлены роли `admin` и `superadmin` (`superadmin/0757` создаётся при старте), refresh-JWT в HttpOnly-cookie по галочке «Сохранить вход», `/auth/refresh` и `/auth/logout`.
+- В карточке задачи суперадмин видит вкладку «Логи» (история + live WebSocket); обычный `admin` логов на UI не видит. Добавлена страница «Мониторинг» (`/monitoring`, внизу меню, только `superadmin`, без автообновления) и endpoint `/monitoring/overview`.
+- Автотесты backend: **74 теста** (unit + интеграционные: API на тестовой схеме PostgreSQL, Pipeline на локальном HTTP-стенде, компании/Checko/каталоги/Google, сферы, рассылки, экспорт, конкурентные операции); запуск проверок — по явной просьбе.
 
 ---
 
@@ -687,8 +785,8 @@ E2E-тесты в браузере и CI пока вне текущего эта
 4. **Планировщик:** запуск по расписанию (ARQ cron/APScheduler) без изменения API/парсера.
 5. **RAG:** embeddings, векторный индекс, генерация карточек товаров через LLM, валидация и ссылки на источник.
 6. **Битрикс24:** REST webhook, создание лидов/контактов/компаний, поля товара, сегменты, черновики рассылки.
-7. **Рассылка:** e-mail и презентация/файлы, статусы доставки.
-8. **Продакшен:** всё в Docker Compose, HTTPS/reverse proxy, смена секретов, бэкапы, мониторинг, масштабирование worker'ов.
+7. **Рассылка:** реальная отправка e-mail, интеграция с Битрикс24 (получатели, статусы доставки), презентация/файлы.
+8. **Продакшен:** всё в Docker Compose, HTTPS/reverse proxy, смена секретов, бэкапы, внешний мониторинг/алерты, масштабирование worker'ов.
 
 ---
 
@@ -699,8 +797,10 @@ E2E-тесты в браузере и CI пока вне текущего эта
 - Антибот-защита, капчи, JS-сайты: Playwright помогает, но не гарантирует обход; возможны внешние ограничения.
 - `robots.txt` по умолчанию соблюдается; задержка 0.7 сек на источник настраивается, но на больших сайтах обход может занимать минуты/часы.
 - В кэше `data/raw` нет автоматической очистки — нужно следить за размером на диске.
-- Текущая авторизация — один пользователь без ролей; для продакшена нужна полноценная модель пользователей.
-- Секреты по умолчанию (`admin/admin`, dev JWT, пароль БД `1`) не предназначены для продакшена.
+- Авторизация: есть две роли (`admin` / `superadmin`), но нет управления пользователями и разграничения прав на backend API (логи, рассылки, мониторинг доступны любому аутентифицированному пользователю; скрытие логов и мониторинга для `admin` реализовано только в UI). Для продакшена нужна полноценная модель пользователей и проверка ролей на API.
+- Refresh-токены stateless: нет серверного списка отозванных токенов/ротации с инвалидацией; отзыв — удаление cookie при logout/истечении или смена `JWT_SECRET`.
+- Рассылки работают в режиме имитации: реальная отправка писем и интеграция с Битрикс24 не реализованы, получатели — 3 заглушечных контакта.
+- Секреты по умолчанию (`admin/admin`, `superadmin/0757`, dev JWT, пароль БД `1`) не предназначены для продакшена; cookie refresh в локальном HTTP работает с `Secure=false`, в продакшене нужно `REFRESH_COOKIE_SECURE=true` (и `SameSite=None` при cross-site).
 - E2E-тесты в реальном браузере и CI пока не автоматизированы; интеграционные тесты API/Pipeline требуют доступного PostgreSQL (используется отдельная временная схема) и не запускают реальный ARQ/Redis.
 - События WebSocket не буферизуются для переподключившихся клиентов: доступны snapshot и REST-логи; live-события, пропущенные до подключения, не воспроизводятся.
 - Привязка компаний к сферам и фильтр компаний по сфере не реализованы (сферы связаны только с товарами через `item_industries`).

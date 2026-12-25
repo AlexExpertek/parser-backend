@@ -8,6 +8,7 @@ from app.api.routers import (
     industries,
     items,
     mailings,
+    monitoring,
     runs,
     search_settings,
     sources,
@@ -22,5 +23,6 @@ api_router.include_router(sources.router)
 api_router.include_router(companies.router)
 api_router.include_router(industries.router)
 api_router.include_router(mailings.router)
+api_router.include_router(monitoring.router)
 api_router.include_router(exports.router)
 api_router.include_router(search_settings.router)

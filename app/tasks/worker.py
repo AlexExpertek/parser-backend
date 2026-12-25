@@ -10,3 +10,4 @@ class WorkerSettings:
     max_jobs = 2
     job_timeout = 60 * 60 * 4
     keep_result = 3600
+    health_check_interval = 30

@@ -74,11 +74,11 @@ async def _call(webhook_url: str, method: str, payload: dict[str, Any]) -> Any:
     return data.get("result")
 
 
-async def _resolve_contact_id(webhook_url: str) -> int:
+async def _resolve_contact_id(webhook_url: str, email: str, name: str) -> int:
     result = await _call(
         webhook_url,
         "crm.duplicate.findbycomm",
-        {"type": "EMAIL", "values": [BITRIX_TO_EMAIL], "entity_type": "CONTACT"},
+        {"type": "EMAIL", "values": [email], "entity_type": "CONTACT"},
     )
     if isinstance(result, dict):
         contact_ids = result.get("CONTACT") or []
@@ -92,8 +92,8 @@ async def _resolve_contact_id(webhook_url: str) -> int:
         "crm.contact.add",
         {
             "fields": {
-                "NAME": BITRIX_TO_NAME,
-                "EMAIL": [{"VALUE": BITRIX_TO_EMAIL, "VALUE_TYPE": "WORK"}],
+                "NAME": name,
+                "EMAIL": [{"VALUE": email, "VALUE_TYPE": "WORK"}],
             }
         },
     )
@@ -113,11 +113,19 @@ async def _current_user_id(webhook_url: str) -> int:
     raise BitrixError("Битрикс24 не вернул ID пользователя вебхука")
 
 
-async def send_email(settings: Settings, *, subject: str, body_html: str) -> None:
+async def send_email(
+    settings: Settings,
+    *,
+    to_email: str,
+    to_name: str | None = None,
+    subject: str,
+    body_html: str,
+) -> None:
     webhook_url = (settings.bitrix24_webhook_url or "").strip()
     if not webhook_url:
         raise BitrixError("BITRIX24_WEBHOOK_URL не настроен")
-    contact_id = await _resolve_contact_id(webhook_url)
+    contact_name = (to_name or to_email.split("@")[0]).strip() or to_email.split("@")[0]
+    contact_id = await _resolve_contact_id(webhook_url, to_email, contact_name[:255])
     responsible_id = await _current_user_id(webhook_url)
     now = datetime.now(UTC)
     fields = {
@@ -130,7 +138,7 @@ async def send_email(settings: Settings, *, subject: str, body_html: str) -> Non
         "OWNER_TYPE_ID": 3,
         "TYPE_ID": 4,
         "COMMUNICATIONS": [
-            {"VALUE": BITRIX_TO_EMAIL, "ENTITY_ID": contact_id, "ENTITY_TYPE_ID": 3}
+            {"VALUE": to_email, "ENTITY_ID": contact_id, "ENTITY_TYPE_ID": 3}
         ],
         "START_TIME": now.isoformat(timespec="seconds"),
         "END_TIME": (now + timedelta(hours=1)).isoformat(timespec="seconds"),

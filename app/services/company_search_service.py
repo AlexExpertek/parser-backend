@@ -7,8 +7,9 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.config import Settings
 from app.db.enums import LogLevel, RunStatus
-from app.db.models import Company
+from app.db.models import Company, Contact
 from app.repositories.companies import CompanyRepository
+from app.repositories.contacts import ContactRepository
 from app.repositories.logs import LogRepository
 from app.repositories.runs import RunRepository
 from app.services.checko import (
@@ -24,6 +25,13 @@ from app.services.event_bus import EventBus, cancel_key
 from app.services.google_search import GoogleSearchClient
 
 logger = logging.getLogger(__name__)
+
+PROVIDER_CONTACT_SOURCE_TYPES = {
+    "checko": "checko",
+    "google": "company_site",
+    "productcenter": "catalog",
+    "proizvoditel_rf": "catalog",
+}
 
 
 class CompanySearchService:
@@ -181,6 +189,10 @@ class CompanySearchService:
         updated = 0
         async with self.session_factory() as session:
             repo = CompanyRepository(session)
+            contact_rows: list[Contact] = []
+            contact_source_type = PROVIDER_CONTACT_SOURCE_TYPES.get(
+                provider, "company_site"
+            )
             for parsed in records:
                 if not parsed:
                     continue
@@ -297,6 +309,34 @@ class CompanySearchService:
                         matched_okved[:20] if matched_okved else None,
                     )
                     linked_new += 1
+                for email in parsed.get("emails") or []:
+                    if email:
+                        contact_rows.append(
+                            Contact(
+                                run_id=self.run_id,
+                                company_id=company.id,
+                                email=str(email),
+                                phone=None,
+                                source_type=contact_source_type,
+                                source_url=company.website,
+                                context_name=company.name,
+                            )
+                        )
+                for phone in parsed.get("phones") or []:
+                    if phone:
+                        contact_rows.append(
+                            Contact(
+                                run_id=self.run_id,
+                                company_id=company.id,
+                                email=None,
+                                phone=str(phone),
+                                source_type=contact_source_type,
+                                source_url=company.website,
+                                context_name=company.name,
+                            )
+                        )
+            if contact_rows:
+                await ContactRepository(session).add_unique(contact_rows)
             await repo.commit()
         return linked_new, updated
 

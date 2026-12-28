@@ -11,7 +11,7 @@ import pytest
 from sqlalchemy import select
 
 from app.db.enums import RunStatus
-from app.db.models import CrawlRun, Industry, Item, Page, RunLog, Source
+from app.db.models import Contact, CrawlRun, Industry, Item, Page, RunLog, Source
 from app.parser.config import KeywordConfig, WeightedTerm
 from app.repositories.search_settings import SearchSettingsRepository
 from app.services.pipeline_service import PipelineService
@@ -203,6 +203,9 @@ async def test_pipeline_crawls_db_source_with_search_snapshot(
 
         pages = list((await session.scalars(select(Page).where(Page.run_id == run_id))).all())
         items = list((await session.scalars(select(Item).where(Item.run_id == run_id))).all())
+        contacts = list(
+            (await session.scalars(select(Contact).where(Contact.run_id == run_id))).all()
+        )
         logs = list((await session.scalars(select(RunLog).where(RunLog.run_id == run_id))).all())
 
     assert {page.url for page in pages} == {
@@ -230,6 +233,19 @@ async def test_pipeline_crawls_db_source_with_search_snapshot(
     assert item.score > 0
     assert item.description and "алюминиевого сплава" in item.description
     assert [entry.id for entry in item.industries] == [industry_id]
+
+    assert len(contacts) == 2
+    assert all(contact.source_type == "product" for contact in contacts)
+    assert all(contact.run_id == run_id for contact in contacts)
+    assert all(contact.context_name == "Тестовая лента" for contact in contacts)
+    email_contact = next(contact for contact in contacts if contact.email)
+    assert email_contact.email == "sales@example.ru"
+    assert email_contact.phone is None
+    assert email_contact.company_id is None
+    assert email_contact.source_url == item.url
+    phone_contact = next(contact for contact in contacts if contact.phone)
+    assert phone_contact.email is None
+    assert "495" in phone_contact.phone
 
     assert any(log.message == "Обход завершён" for log in logs)
     assert all(log.level != "error" for log in logs)

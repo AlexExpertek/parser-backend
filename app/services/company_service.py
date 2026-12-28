@@ -2,8 +2,9 @@ import re
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.db.models import Company, Source
+from app.db.models import Company, Contact, Source
 from app.repositories.companies import CompanyRepository
+from app.repositories.contacts import ContactRepository
 from app.repositories.sources import SourceRepository
 from app.schemas.source import SourceCreateRequest
 from app.services.checko import (
@@ -91,6 +92,33 @@ class CompanyService:
         if parsed["phones"]:
             company.phones = parsed["phones"]
         company.origins = merge_origin(company.origins, parsed["origin"])
+        contact_rows: list[Contact] = []
+        for email in parsed["emails"]:
+            contact_rows.append(
+                Contact(
+                    run_id=None,
+                    company_id=company.id,
+                    email=email,
+                    phone=None,
+                    source_type="checko",
+                    source_url=company.website,
+                    context_name=company.name,
+                )
+            )
+        for phone in parsed["phones"]:
+            contact_rows.append(
+                Contact(
+                    run_id=None,
+                    company_id=company.id,
+                    email=None,
+                    phone=phone,
+                    source_type="checko",
+                    source_url=company.website,
+                    context_name=company.name,
+                )
+            )
+        if contact_rows:
+            await ContactRepository(self.session).add_unique(contact_rows)
         await self.repo.commit()
         await self.session.refresh(company)
         return company

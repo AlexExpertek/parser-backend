@@ -13,7 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from app.core.config import Settings
 from app.core.exceptions import FetchError, SourceAuthError
 from app.db.enums import FetchMode, LogLevel, RunStatus
-from app.db.models import Item, ItemIndustry, Page
+from app.db.models import Contact, Item, ItemIndustry, Page
 from app.parser.config import KeywordConfig, SourceConfig, load_keywords
 from app.parser.dedupe.dedupe import DedupeTracker
 from app.parser.discovery.links import LinkFilter, extract_links
@@ -36,6 +36,7 @@ from app.parser.normalize import (
     normalize_phone,
     root_domain,
 )
+from app.repositories.contacts import ContactRepository
 from app.repositories.industries import IndustryRepository
 from app.repositories.items import ItemRepository
 from app.repositories.logs import LogRepository
@@ -515,6 +516,7 @@ class PipelineService:
             runs = RunRepository(session)
             pages = PageRepository(session)
             items_repo = ItemRepository(session)
+            contacts_repo = ContactRepository(session)
 
             for outcome in outcomes:
                 for warning in outcome.warnings:
@@ -579,6 +581,11 @@ class PipelineService:
                             )
                     if industry_links:
                         await items_repo.bulk_add_industry_links(industry_links)
+                    contact_rows: list[Contact] = []
+                    for item in new_items:
+                        contact_rows.extend(self._contacts_from_item(item))
+                    if contact_rows:
+                        await contacts_repo.add_unique(contact_rows)
                     items_delta += len(new_items)
 
             await session.commit()
@@ -608,6 +615,35 @@ class PipelineService:
                     "errors_count": self._errors,
                 },
             )
+
+    @staticmethod
+    def _contacts_from_item(item: Item) -> list[Contact]:
+        rows: list[Contact] = []
+        for email in item.emails or []:
+            rows.append(
+                Contact(
+                    run_id=item.run_id,
+                    company_id=None,
+                    email=email,
+                    phone=None,
+                    source_type="product",
+                    source_url=item.url,
+                    context_name=item.name,
+                )
+            )
+        for phone in item.phones or []:
+            rows.append(
+                Contact(
+                    run_id=item.run_id,
+                    company_id=None,
+                    email=None,
+                    phone=phone,
+                    source_type="product",
+                    source_url=item.url,
+                    context_name=item.name,
+                )
+            )
+        return rows
 
     def _build_item(
         self,

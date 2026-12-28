@@ -5,7 +5,7 @@ import pytest
 from sqlalchemy import select
 
 from app.db.enums import RunStatus
-from app.db.models import Company, CrawlRun, RunCompany
+from app.db.models import Company, Contact, CrawlRun, RunCompany
 from app.repositories.runs import RunRepository
 from app.services import company_providers as company_providers_module
 from app.services.catalog_search import (
@@ -284,9 +284,23 @@ async def test_company_search_combines_all_three_providers_and_dedupes(
         assert run.errors_count == 0
         companies = list((await session.scalars(select(Company))).all())
         links = list((await session.scalars(select(RunCompany))).all())
+        contacts = list((await session.scalars(select(Contact))).all())
 
     assert len(companies) == 2
     assert len(links) == 2
+    assert len(contacts) == 2
+    assert all(contact.run_id == run_id for contact in contacts)
+    assert all(contact.source_type == "catalog" for contact in contacts)
+    assert all(contact.context_name == "ООО Огнеупор" for contact in contacts)
+    assert all(contact.source_url == "https://refractory.example" for contact in contacts)
+    email_contact = next(contact for contact in contacts if contact.email)
+    assert email_contact.email == "info@refractory.example"
+    assert email_contact.phone is None
+    phone_contact = next(contact for contact in contacts if contact.phone)
+    assert phone_contact.email is None
+    assert phone_contact.phone == "+7 (495) 123-45-67"
+    first_company = next(item for item in companies if item.inn == "7700000001")
+    assert {contact.company_id for contact in contacts} == {first_company.id}
     merged = next(item for item in companies if item.inn == "7700000001")
     assert set(merged.okved_codes) == {"23.20"}
     assert {origin["provider"] for origin in merged.origins} == {

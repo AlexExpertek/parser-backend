@@ -1,3 +1,4 @@
+import re
 from datetime import UTC, date, datetime
 from html import escape
 from typing import Any
@@ -14,15 +15,19 @@ from app.db.models import (
     MailingLog,
     MailingRecipient,
 )
+from app.repositories.contacts import ContactRepository
 from app.repositories.mailings import MailingsRepository
 from app.schemas.mailing import MailingCreateRequest
 from app.services.bitrix24 import (
     BITRIX_FROM_EMAIL,
     BITRIX_TO_EMAIL,
+    BITRIX_TO_NAME,
     BitrixError,
     list_bitrix_recipients,
     send_email,
 )
+
+_SCRIPT_TAG_RE = re.compile(r"<\s*script[^>]*>.*?<\s*/\s*script\s*>", re.IGNORECASE | re.DOTALL)
 
 
 class MailingNotFoundError(LookupError):
@@ -85,7 +90,9 @@ class MailingService:
         return mailing
 
     async def create(self, payload: MailingCreateRequest, username: str) -> Mailing:
-        recipients_rows = self._build_recipients()
+        recipients_rows = await self._build_recipients(payload.contact_ids, payload.emails)
+        if payload.action == "send" and not recipients_rows:
+            raise MailingValidationError("Выберите хотя бы одного получателя")
         items_rows = await self._build_items(payload.item_ids)
         company_rows = await self._build_companies(payload.company_ids)
         mailing = Mailing(
@@ -135,7 +142,9 @@ class MailingService:
             raise MailingConflictError(
                 "Редактировать и отправлять можно только черновик рассылки"
             )
-        recipients_rows = self._build_recipients()
+        recipients_rows = await self._build_recipients(payload.contact_ids, payload.emails)
+        if payload.action == "send" and not recipients_rows:
+            raise MailingValidationError("Выберите хотя бы одного получателя")
         items_rows = await self._build_items(payload.item_ids)
         company_rows = await self._build_companies(payload.company_ids)
         mailing.title = payload.title
@@ -179,20 +188,54 @@ class MailingService:
         await self.session.delete(mailing)
         await self.repo.commit()
 
-    def _build_recipients(self) -> list[MailingRecipient]:
-        contacts = list_bitrix_recipients()
+    async def _build_recipients(
+        self, contact_ids: list[int], emails: list[str]
+    ) -> list[MailingRecipient]:
         rows: list[MailingRecipient] = []
-        for contact in contacts:
+        seen_emails: set[str] = set()
+        if contact_ids:
+            contacts = await ContactRepository(self.session).get_by_ids(contact_ids)
+            by_id = {int(contact.id): contact for contact in contacts}
+            missing = [value for value in contact_ids if value not in by_id]
+            if missing:
+                raise MailingValidationError(
+                    "Контакты не найдены: " + ", ".join(str(value) for value in missing)
+                )
+            for contact_id in contact_ids:
+                contact = by_id[contact_id]
+                email = (contact.email or "").strip()
+                if not email:
+                    raise MailingValidationError(f"У контакта #{contact_id} нет e-mail")
+                email_key = email.lower()
+                if email_key in seen_emails:
+                    continue
+                seen_emails.add(email_key)
+                rows.append(
+                    MailingRecipient(
+                        bitrix_id=f"contact:{contact.id}",
+                        name=(
+                            contact.company_name
+                            or contact.context_name
+                            or email
+                        )[:255],
+                        email=email,
+                        department=None,
+                        status="pending",
+                    )
+                )
+        for raw_email in emails:
+            email = raw_email.strip()
+            email_key = email.lower()
+            if not email or email_key in seen_emails:
+                continue
+            seen_emails.add(email_key)
+            is_hardcoded = email_key == BITRIX_TO_EMAIL.lower()
             rows.append(
                 MailingRecipient(
-                    bitrix_id=str(contact["bitrix_id"]),
-                    name=str(contact["name"]),
-                    email=str(contact["email"]),
-                    department=(
-                        str(contact["department"])
-                        if contact.get("department")
-                        else None
-                    ),
+                    bitrix_id="hardcoded" if is_hardcoded else "manual",
+                    name=BITRIX_TO_NAME if is_hardcoded else email.split("@")[0],
+                    email=email,
+                    department=None,
                     status="pending",
                 )
             )
@@ -252,45 +295,62 @@ class MailingService:
 
     async def _deliver(self, mailing: Mailing) -> None:
         mailing.started_at = datetime.now(UTC)
-        try:
-            await send_email(
-                self.settings,
-                subject=mailing.subject,
-                body_html=self._build_body_html(mailing),
-            )
-        except BitrixError as exc:
-            error_text = str(exc)
-            mailing.status = "failed"
-            mailing.finished_at = datetime.now(UTC)
-            mailing.sent_count = 0
-            mailing.error_count = len(mailing.recipients)
-            mailing.error_message = error_text
-            for recipient in mailing.recipients:
+        body_html = self._build_body_html(mailing)
+        sent_count = 0
+        error_count = 0
+        errors: list[str] = []
+        sent_emails: list[str] = []
+        for recipient in mailing.recipients:
+            try:
+                await send_email(
+                    self.settings,
+                    to_email=recipient.email,
+                    to_name=recipient.name,
+                    subject=mailing.subject,
+                    body_html=body_html,
+                )
+            except BitrixError as exc:
+                error_text = str(exc)
                 recipient.status = "failed"
                 recipient.error = error_text
                 recipient.sent_at = None
+                error_count += 1
+                errors.append(f"{recipient.email}: {error_text}")
+                mailing.logs.append(
+                    MailingLog(
+                        level="error",
+                        message=(
+                            f"Ошибка отправки через Битрикс24 на "
+                            f"{recipient.email}: {error_text}"
+                        ),
+                    )
+                )
+            else:
+                recipient.status = "sent"
+                recipient.error = None
+                recipient.sent_at = datetime.now(UTC)
+                sent_count += 1
+                sent_emails.append(recipient.email)
+        finished = datetime.now(UTC)
+        mailing.finished_at = finished
+        mailing.sent_count = sent_count
+        mailing.error_count = error_count
+        mailing.error_message = "; ".join(errors) if errors else None
+        if sent_count == 0:
+            mailing.status = "failed"
             mailing.logs.append(
                 MailingLog(
                     level="error",
-                    message=f"Ошибка отправки через Битрикс24: {error_text}",
+                    message="Письма не отправлены через Битрикс24",
                 )
             )
             return
-        finished = datetime.now(UTC)
         mailing.status = "completed"
-        mailing.finished_at = finished
-        mailing.sent_count = len(mailing.recipients)
-        mailing.error_count = 0
-        mailing.error_message = None
-        for recipient in mailing.recipients:
-            recipient.status = "sent"
-            recipient.sent_at = finished
-            recipient.error = None
         mailing.logs.append(
             MailingLog(
                 level="info",
                 message=(
-                    f"Письмо отправлено через Битрикс24 на {BITRIX_TO_EMAIL} "
+                    f"Письмо отправлено через Битрикс24 на {', '.join(sent_emails)} "
                     f"(отправитель {BITRIX_FROM_EMAIL})"
                 ),
             )
@@ -300,8 +360,11 @@ class MailingService:
     def _build_body_html(mailing: Mailing) -> str:
         parts: list[str] = []
         if mailing.body:
-            text = escape(mailing.body).replace("\n", "<br>")
-            parts.append(f"<p>{text}</p>")
+            if re.search(r"<[a-zA-Z][^>]*>", mailing.body):
+                parts.append(_SCRIPT_TAG_RE.sub("", mailing.body))
+            else:
+                text = escape(mailing.body).replace("\n", "<br>")
+                parts.append(f"<p>{text}</p>")
         if mailing.items:
             item_lines: list[str] = []
             for item in mailing.items:

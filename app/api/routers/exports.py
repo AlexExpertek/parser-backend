@@ -34,6 +34,32 @@ async def export_items(
     )
 
 
+@router.get("/contacts/export")
+async def export_contacts(
+    run_id: int | None = Query(None),
+    company_id: int | None = Query(None),
+    q: str | None = Query(None),
+    source_type: str | None = Query(None),
+    email_only: bool = Query(False),
+    format: str = Query("csv", pattern="^(csv|xlsx)$"),
+    session: AsyncSession = Depends(get_session),
+    _: User = Depends(get_current_user),
+) -> Response:
+    payload, filename, media_type = await ExportService(session).build_contacts(
+        format,
+        run_id=run_id,
+        company_id=company_id,
+        q=q,
+        source_type=source_type,
+        email_only=email_only,
+    )
+    return Response(
+        content=payload,
+        media_type=media_type,
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
 @router.get("/runs/{run_id}/export")
 async def export_run(
     run_id: int,

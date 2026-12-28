@@ -1,7 +1,10 @@
+import re
 from datetime import datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+_EMAIL_PATTERN = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
 
 class BitrixRecipientResponse(BaseModel):
@@ -19,6 +22,8 @@ class MailingCreateRequest(BaseModel):
     subject: str = Field(min_length=1, max_length=500)
     body: str | None = None
     recipient_ids: list[int] = Field(default_factory=list)
+    contact_ids: list[int] = Field(default_factory=list)
+    emails: list[str] = Field(default_factory=list)
     item_ids: list[int] = Field(default_factory=list)
     company_ids: list[int] = Field(default_factory=list)
     action: Literal["send", "draft"] = "send"
@@ -31,7 +36,7 @@ class MailingCreateRequest(BaseModel):
         cleaned = value.strip()
         return cleaned or None
 
-    @field_validator("recipient_ids", "item_ids", "company_ids")
+    @field_validator("recipient_ids", "contact_ids", "item_ids", "company_ids")
     @classmethod
     def clean_ids(cls, values: list[int]) -> list[int]:
         result: list[int] = []
@@ -39,6 +44,29 @@ class MailingCreateRequest(BaseModel):
             if value not in result:
                 result.append(value)
         return result
+
+    @field_validator("emails")
+    @classmethod
+    def clean_emails(cls, values: list[str]) -> list[str]:
+        result: list[str] = []
+        seen: set[str] = set()
+        for raw in values:
+            email = raw.strip().lower()
+            if not email:
+                continue
+            if not _EMAIL_PATTERN.match(email):
+                raise ValueError(f"Некорректный e-mail: {raw}")
+            if email in seen:
+                continue
+            seen.add(email)
+            result.append(email)
+        return result
+
+    @model_validator(mode="after")
+    def validate_send(self) -> "MailingCreateRequest":
+        if self.action == "send" and not (self.contact_ids or self.emails):
+            raise ValueError("Выберите хотя бы одного получателя")
+        return self
 
 
 class MailingRecipientResponse(BaseModel):

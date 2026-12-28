@@ -44,6 +44,8 @@ class Settings(BaseSettings):
     google_base_url: str = "https://www.googleapis.com/customsearch/v1"
     google_daily_limit: int = 100
 
+    bitrix24_webhook_url: str | None = None
+
     max_concurrent_fetches: int = 5
     playwright_concurrency: int = 1
     request_timeout_seconds: float = 20.0

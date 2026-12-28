@@ -1,7 +1,7 @@
 from datetime import datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
 class BitrixRecipientResponse(BaseModel):
@@ -39,12 +39,6 @@ class MailingCreateRequest(BaseModel):
             if value not in result:
                 result.append(value)
         return result
-
-    @model_validator(mode="after")
-    def validate_send(self) -> "MailingCreateRequest":
-        if self.action == "send" and not self.recipient_ids:
-            raise ValueError("Выберите хотя бы одного получателя")
-        return self
 
 
 class MailingRecipientResponse(BaseModel):

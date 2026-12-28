@@ -1,8 +1,10 @@
 from datetime import UTC, date, datetime
+from html import escape
 from typing import Any
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.config import Settings, get_settings
 from app.db.models import (
     Company,
     Item,
@@ -14,7 +16,13 @@ from app.db.models import (
 )
 from app.repositories.mailings import MailingsRepository
 from app.schemas.mailing import MailingCreateRequest
-from app.services.bitrix24 import list_bitrix_recipients
+from app.services.bitrix24 import (
+    BITRIX_FROM_EMAIL,
+    BITRIX_TO_EMAIL,
+    BitrixError,
+    list_bitrix_recipients,
+    send_email,
+)
 
 
 class MailingNotFoundError(LookupError):
@@ -29,9 +37,14 @@ class MailingValidationError(ValueError):
     pass
 
 
+class MailingDeliveryError(RuntimeError):
+    pass
+
+
 class MailingService:
-    def __init__(self, session: AsyncSession) -> None:
+    def __init__(self, session: AsyncSession, settings: Settings | None = None) -> None:
         self.session = session
+        self.settings = settings or get_settings()
         self.repo = MailingsRepository(session)
 
     @staticmethod
@@ -72,7 +85,7 @@ class MailingService:
         return mailing
 
     async def create(self, payload: MailingCreateRequest, username: str) -> Mailing:
-        recipients_rows = self._build_recipients(payload.recipient_ids)
+        recipients_rows = self._build_recipients()
         items_rows = await self._build_items(payload.item_ids)
         company_rows = await self._build_companies(payload.company_ids)
         mailing = Mailing(
@@ -98,10 +111,14 @@ class MailingService:
                 ),
             )
         )
-        if payload.action == "send":
-            self._complete_imitation(mailing)
         self.session.add(mailing)
+        if payload.action == "send":
+            await self._deliver(mailing)
         await self.repo.commit()
+        if mailing.status == "failed":
+            raise MailingDeliveryError(
+                mailing.error_message or "Не удалось отправить письмо через Битрикс24"
+            )
         created = await self.repo.get(mailing.id, with_details=True)
         if created is None:
             raise MailingNotFoundError("Рассылка не найдена")
@@ -118,7 +135,7 @@ class MailingService:
             raise MailingConflictError(
                 "Редактировать и отправлять можно только черновик рассылки"
             )
-        recipients_rows = self._build_recipients(payload.recipient_ids)
+        recipients_rows = self._build_recipients()
         items_rows = await self._build_items(payload.item_ids)
         company_rows = await self._build_companies(payload.company_ids)
         mailing.title = payload.title
@@ -137,10 +154,19 @@ class MailingService:
         mailing.error_message = None
         if payload.action == "draft":
             mailing.logs.append(MailingLog(level="info", message="Черновик обновлён"))
+            await self.repo.commit()
         else:
             mailing.logs.append(MailingLog(level="info", message="Черновик отправлен"))
-            self._complete_imitation(mailing)
-        await self.repo.commit()
+            await self._deliver(mailing)
+            failed = mailing.status == "failed"
+            error_message = mailing.error_message
+            if failed:
+                mailing.status = "draft"
+            await self.repo.commit()
+            if failed:
+                raise MailingDeliveryError(
+                    error_message or "Не удалось отправить письмо через Битрикс24"
+                )
         updated = await self.repo.get(mailing_id, with_details=True)
         if updated is None:
             raise MailingNotFoundError("Рассылка не найдена")
@@ -153,16 +179,10 @@ class MailingService:
         await self.session.delete(mailing)
         await self.repo.commit()
 
-    def _build_recipients(self, recipient_ids: list[int]) -> list[MailingRecipient]:
-        contacts = {int(contact["id"]): contact for contact in list_bitrix_recipients()}
-        missing = [value for value in recipient_ids if value not in contacts]
-        if missing:
-            raise MailingValidationError(
-                "Получатели не найдены: " + ", ".join(str(value) for value in missing)
-            )
+    def _build_recipients(self) -> list[MailingRecipient]:
+        contacts = list_bitrix_recipients()
         rows: list[MailingRecipient] = []
-        for recipient_id in recipient_ids:
-            contact = contacts[recipient_id]
+        for contact in contacts:
             rows.append(
                 MailingRecipient(
                     bitrix_id=str(contact["bitrix_id"]),
@@ -230,24 +250,98 @@ class MailingService:
             )
         return rows
 
-    @staticmethod
-    def _complete_imitation(mailing: Mailing) -> None:
-        now = datetime.now(UTC)
+    async def _deliver(self, mailing: Mailing) -> None:
+        mailing.started_at = datetime.now(UTC)
+        try:
+            await send_email(
+                self.settings,
+                subject=mailing.subject,
+                body_html=self._build_body_html(mailing),
+            )
+        except BitrixError as exc:
+            error_text = str(exc)
+            mailing.status = "failed"
+            mailing.finished_at = datetime.now(UTC)
+            mailing.sent_count = 0
+            mailing.error_count = len(mailing.recipients)
+            mailing.error_message = error_text
+            for recipient in mailing.recipients:
+                recipient.status = "failed"
+                recipient.error = error_text
+                recipient.sent_at = None
+            mailing.logs.append(
+                MailingLog(
+                    level="error",
+                    message=f"Ошибка отправки через Битрикс24: {error_text}",
+                )
+            )
+            return
+        finished = datetime.now(UTC)
         mailing.status = "completed"
-        mailing.started_at = now
-        mailing.finished_at = now
+        mailing.finished_at = finished
         mailing.sent_count = len(mailing.recipients)
         mailing.error_count = 0
+        mailing.error_message = None
         for recipient in mailing.recipients:
             recipient.status = "sent"
-            recipient.sent_at = now
+            recipient.sent_at = finished
             recipient.error = None
         mailing.logs.append(
             MailingLog(
                 level="info",
                 message=(
-                    f"Имитация отправки: писем отправлено — "
-                    f"{len(mailing.recipients)}, реальная отправка не выполнялась"
+                    f"Письмо отправлено через Битрикс24 на {BITRIX_TO_EMAIL} "
+                    f"(отправитель {BITRIX_FROM_EMAIL})"
                 ),
             )
         )
+
+    @staticmethod
+    def _build_body_html(mailing: Mailing) -> str:
+        parts: list[str] = []
+        if mailing.body:
+            text = escape(mailing.body).replace("\n", "<br>")
+            parts.append(f"<p>{text}</p>")
+        if mailing.items:
+            item_lines: list[str] = []
+            for item in mailing.items:
+                title = escape(item.name or f"Товар #{item.item_id}")
+                article = f" (арт. {escape(item.article)})" if item.article else ""
+                url = (
+                    f' — <a href="{escape(item.url, quote=True)}">'
+                    f"{escape(item.url)}</a>"
+                    if item.url
+                    else ""
+                )
+                chars = ""
+                if item.characteristics:
+                    chars = "".join(
+                        f"<li>{escape(str(key))}: {escape(str(value))}</li>"
+                        for key, value in item.characteristics.items()
+                    )
+                    chars = f"<ul>{chars}</ul>"
+                item_lines.append(f"<li>{title}{article}{url}{chars}</li>")
+            parts.append("<h3>Товары</h3><ul>" + "".join(item_lines) + "</ul>")
+        if mailing.companies:
+            company_lines: list[str] = []
+            for company in mailing.companies:
+                details: list[str] = []
+                if company.inn:
+                    details.append(f"ИНН {escape(company.inn)}")
+                if company.website:
+                    details.append(
+                        f'<a href="{escape(company.website, quote=True)}">'
+                        f"{escape(company.website)}</a>"
+                    )
+                if company.region:
+                    details.append(escape(company.region))
+                if company.emails:
+                    details.append(escape(", ".join(company.emails)))
+                if company.phones:
+                    details.append(escape(", ".join(company.phones)))
+                suffix = f" — {'; '.join(details)}" if details else ""
+                company_lines.append(f"<li>{escape(company.name)}{suffix}</li>")
+            parts.append("<h3>Компании</h3><ul>" + "".join(company_lines) + "</ul>")
+        if not parts:
+            parts.append(f"<p>{escape(mailing.subject)}</p>")
+        return "<html><body>" + "".join(parts) + "</body></html>"

@@ -5,6 +5,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_current_user
+from app.core.config import Settings, get_settings
 from app.db.models import User
 from app.db.session import get_session
 from app.schemas.mailing import (
@@ -16,6 +17,7 @@ from app.schemas.mailing import (
 )
 from app.services.mailing_service import (
     MailingConflictError,
+    MailingDeliveryError,
     MailingNotFoundError,
     MailingService,
     MailingValidationError,
@@ -81,13 +83,21 @@ async def list_mailings(
 async def create_mailing(
     payload: MailingCreateRequest,
     session: AsyncSession = Depends(get_session),
+    settings: Settings = Depends(get_settings),
     current_user: User = Depends(get_current_user),
 ) -> MailingDetailResponse:
     try:
-        mailing = await MailingService(session).create(payload, current_user.username)
+        mailing = await MailingService(session, settings).create(
+            payload, current_user.username
+        )
     except MailingValidationError as exc:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)
+        ) from exc
+    except MailingDeliveryError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"Не удалось отправить письмо через Битрикс24: {exc}",
         ) from exc
     return MailingDetailResponse.model_validate(mailing)
 
@@ -110,10 +120,11 @@ async def update_mailing(
     mailing_id: int,
     payload: MailingCreateRequest,
     session: AsyncSession = Depends(get_session),
+    settings: Settings = Depends(get_settings),
     current_user: User = Depends(get_current_user),
 ) -> MailingDetailResponse:
     try:
-        mailing = await MailingService(session).update(
+        mailing = await MailingService(session, settings).update(
             mailing_id, payload, current_user.username
         )
     except MailingNotFoundError as exc:
@@ -123,6 +134,11 @@ async def update_mailing(
     except MailingValidationError as exc:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)
+        ) from exc
+    except MailingDeliveryError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"Не удалось отправить письмо через Битрикс24: {exc}",
         ) from exc
     return MailingDetailResponse.model_validate(mailing)
 

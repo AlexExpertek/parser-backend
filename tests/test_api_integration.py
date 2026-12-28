@@ -1300,6 +1300,189 @@ async def test_contacts_list_filters_and_export(api_env: ApiEnv) -> None:
     assert sheet.cell(row=2, column=5).value == "Сайт компании"
 
 
+async def test_mailing_attachments_upload_and_send(
+    api_env: ApiEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import base64
+
+    env = api_env
+    headers = await auth_headers(env)
+    sent: list[dict[str, object]] = []
+
+    async def fake_send_email(
+        settings: Settings,
+        *,
+        to_email: str,
+        to_name: str | None = None,
+        subject: str,
+        body_html: str,
+        attachments: list[dict[str, str]] | None = None,
+    ) -> None:
+        sent.append({"to_email": to_email, "attachments": attachments or []})
+
+    monkeypatch.setattr("app.services.mailing_service.send_email", fake_send_email)
+
+    assert (await env.client.post(f"{API}/mailings/attachments", json={})).status_code == 401
+    pdf_bytes = b"%PDF-1.4 test presentation"
+    upload_one = await env.client.post(
+        f"{API}/mailings/attachments",
+        headers=headers,
+        json={
+            "filename": "presentation.pdf",
+            "content_type": "application/pdf",
+            "data_base64": base64.b64encode(pdf_bytes).decode("ascii"),
+        },
+    )
+    assert upload_one.status_code == 201, upload_one.text
+    attachment_one = upload_one.json()
+    assert attachment_one["filename"] == "presentation.pdf"
+    assert attachment_one["content_type"] == "application/pdf"
+    assert attachment_one["size"] == len(pdf_bytes)
+    assert "data" not in attachment_one
+    attachment_one_id = attachment_one["id"]
+
+    docx_bytes = b"PK\x03\x04 fake docx"
+    docx_content_type = (
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+    )
+    upload_two = await env.client.post(
+        f"{API}/mailings/attachments",
+        headers=headers,
+        json={
+            "filename": "C:\\files\\offer.docx",
+            "content_type": docx_content_type,
+            "data_base64": "data:application/octet-stream;base64,"
+            + base64.b64encode(docx_bytes).decode("ascii"),
+        },
+    )
+    assert upload_two.status_code == 201, upload_two.text
+    attachment_two = upload_two.json()
+    assert attachment_two["filename"] == "offer.docx"
+    assert attachment_two["size"] == len(docx_bytes)
+    attachment_two_id = attachment_two["id"]
+
+    invalid = await env.client.post(
+        f"{API}/mailings/attachments",
+        headers=headers,
+        json={"filename": "bad.pdf", "data_base64": "%%%not-base64%%%"},
+    )
+    assert invalid.status_code == 422
+
+    created = await env.client.post(
+        f"{API}/mailings",
+        headers=headers,
+        json={
+            "title": "КП с вложением",
+            "subject": "Предложение",
+            "emails": ["klavrenuk@yandex.ru"],
+            "attachment_ids": [attachment_one_id, attachment_two_id],
+            "action": "send",
+        },
+    )
+    assert created.status_code == 201, created.text
+    created_body = created.json()
+    assert created_body["status"] == "completed"
+    assert created_body["attachments_count"] == 2
+    assert [item["filename"] for item in created_body["attachments"]] == [
+        "presentation.pdf",
+        "offer.docx",
+    ]
+    assert created_body["attachments"][0]["size"] == len(pdf_bytes)
+    assert sent and sent[0]["to_email"] == "klavrenuk@yandex.ru"
+    sent_attachments = sent[0]["attachments"]
+    assert sent_attachments == [
+        {
+            "filename": "presentation.pdf",
+            "data_base64": base64.b64encode(pdf_bytes).decode("ascii"),
+        },
+        {
+            "filename": "offer.docx",
+            "data_base64": base64.b64encode(docx_bytes).decode("ascii"),
+        },
+    ]
+
+    listed = await env.client.get(f"{API}/mailings", headers=headers)
+    assert listed.status_code == 200
+    assert listed.json()["items"][0]["attachments_count"] == 2
+
+    unknown_attachment = await env.client.post(
+        f"{API}/mailings",
+        headers=headers,
+        json={
+            "title": "Ошибка вложения",
+            "subject": "Тема",
+            "emails": ["klavrenuk@yandex.ru"],
+            "attachment_ids": [999999],
+            "action": "send",
+        },
+    )
+    assert unknown_attachment.status_code == 422
+    assert "Вложения не найдены" in unknown_attachment.json()["detail"]
+
+    upload_three = await env.client.post(
+        f"{API}/mailings/attachments",
+        headers=headers,
+        json={
+            "filename": "slides.pptx",
+            "content_type": "application/vnd.ms-powerpoint",
+            "data_base64": base64.b64encode(b"slides").decode("ascii"),
+        },
+    )
+    assert upload_three.status_code == 201
+    attachment_three_id = upload_three.json()["id"]
+
+    draft = await env.client.post(
+        f"{API}/mailings",
+        headers=headers,
+        json={
+            "title": "Черновик с вложением",
+            "subject": "Тема",
+            "emails": ["klavrenuk@yandex.ru"],
+            "attachment_ids": [attachment_three_id],
+            "action": "draft",
+        },
+    )
+    assert draft.status_code == 201, draft.text
+    draft_id = draft.json()["id"]
+    assert draft.json()["attachments_count"] == 1
+    assert draft.json()["attachments"][0]["filename"] == "slides.pptx"
+
+    already_attached = await env.client.post(
+        f"{API}/mailings",
+        headers=headers,
+        json={
+            "title": "Чужое вложение",
+            "subject": "Тема",
+            "emails": ["klavrenuk@yandex.ru"],
+            "attachment_ids": [attachment_three_id],
+            "action": "send",
+        },
+    )
+    assert already_attached.status_code == 422
+    assert "уже привязано" in already_attached.json()["detail"]
+
+    sent_draft = await env.client.put(
+        f"{API}/mailings/{draft_id}",
+        headers=headers,
+        json={
+            "title": "Черновик с вложением",
+            "subject": "Тема",
+            "emails": ["klavrenuk@yandex.ru"],
+            "attachment_ids": [attachment_three_id],
+            "action": "send",
+        },
+    )
+    assert sent_draft.status_code == 200, sent_draft.text
+    assert sent_draft.json()["status"] == "completed"
+    assert sent_draft.json()["attachments_count"] == 1
+    assert sent[-1]["attachments"] == [
+        {
+            "filename": "slides.pptx",
+            "data_base64": base64.b64encode(b"slides").decode("ascii"),
+        }
+    ]
+
+
 async def test_cancel_finished_run_is_not_accepted(api_env: ApiEnv) -> None:
     env = api_env
     headers = await auth_headers(env)
@@ -1359,6 +1542,7 @@ async def test_mailings_bitrix_send_draft_validation_and_history(
         to_name: str | None = None,
         subject: str,
         body_html: str,
+        attachments: list[dict[str, str]] | None = None,
     ) -> None:
         sent_letters.append(
             {
@@ -1731,6 +1915,7 @@ async def test_mailing_with_companies_content(
         to_name: str | None = None,
         subject: str,
         body_html: str,
+        attachments: list[dict[str, str]] | None = None,
     ) -> None:
         sent_letters.append(
             {
@@ -1871,6 +2056,7 @@ async def test_mailing_bitrix_delivery_failure_returns_502(
         to_name: str | None = None,
         subject: str,
         body_html: str,
+        attachments: list[dict[str, str]] | None = None,
     ) -> None:
         raise BitrixError('Email send error. "From" is not found')
 
@@ -1949,6 +2135,7 @@ async def test_mailing_bitrix_delivery_failure_returns_502(
         to_name: str | None = None,
         subject: str,
         body_html: str,
+        attachments: list[dict[str, str]] | None = None,
     ) -> None:
         if to_email == "bad@example.ru":
             raise BitrixError("Битрикс24: Email send error")
@@ -1994,6 +2181,7 @@ async def test_mailings_filters_sorting_search_and_stats(
         to_name: str | None = None,
         subject: str,
         body_html: str,
+        attachments: list[dict[str, str]] | None = None,
     ) -> None:
         return None
 

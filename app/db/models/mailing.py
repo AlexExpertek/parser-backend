@@ -1,7 +1,7 @@
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import DateTime, ForeignKey, Integer, String, Text, text
+from sqlalchemy import DateTime, ForeignKey, Integer, LargeBinary, String, Text, text
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -51,6 +51,11 @@ class Mailing(Base):
         cascade="all, delete-orphan",
         order_by="MailingLog.id",
     )
+    attachments: Mapped[list["MailingAttachment"]] = relationship(
+        back_populates="mailing",
+        cascade="all, delete-orphan",
+        order_by="MailingAttachment.id",
+    )
 
     @property
     def items_count(self) -> int:
@@ -59,6 +64,10 @@ class Mailing(Base):
     @property
     def companies_count(self) -> int:
         return len(self.companies)
+
+    @property
+    def attachments_count(self) -> int:
+        return len(self.attachments)
 
 
 class MailingRecipient(Base):
@@ -132,6 +141,24 @@ class MailingCompany(Base):
     )
 
     mailing: Mapped["Mailing"] = relationship(back_populates="companies")
+
+
+class MailingAttachment(Base):
+    __tablename__ = "mailing_attachments"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    mailing_id: Mapped[int | None] = mapped_column(
+        ForeignKey("mailings.id", ondelete="CASCADE"), index=True, nullable=True
+    )
+    filename: Mapped[str] = mapped_column(String(255), nullable=False)
+    content_type: Mapped[str | None] = mapped_column(String(150), nullable=True)
+    size: Mapped[int] = mapped_column(Integer, nullable=False)
+    data: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, nullable=False
+    )
+
+    mailing: Mapped["Mailing | None"] = relationship(back_populates="attachments")
 
 
 class MailingLog(Base):

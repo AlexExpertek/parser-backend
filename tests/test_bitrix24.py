@@ -30,6 +30,10 @@ async def test_send_email_uses_hardcoded_sender_and_recipient(
         to_name="klavrenuk",
         subject="Тема письма",
         body_html="<p>Текст</p>",
+        attachments=[
+            {"filename": "presentation.pdf", "data_base64": "aGVsbG8="},
+            {"filename": "slides.pptx", "data_base64": "d29ybGQ="},
+        ],
     )
 
     assert [method for method, _ in calls] == [
@@ -57,6 +61,10 @@ async def test_send_email_uses_hardcoded_sender_and_recipient(
     ]
     assert fields["SETTINGS"]["MESSAGE_FROM"] == "Ступинский Торговый Дом <info@tdsm.ru>"
     assert fields["SETTINGS"]["DISABLE_SENDING_MESSAGE_COPY"] == "Y"
+    assert fields["FILES"] == [
+        {"fileData": ["presentation.pdf", "aGVsbG8="]},
+        {"fileData": ["slides.pptx", "d29ybGQ="]},
+    ]
     assert fields["START_TIME"]
     assert fields["END_TIME"]
 

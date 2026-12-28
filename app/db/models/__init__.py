@@ -4,6 +4,7 @@ from app.db.models.industry import Industry, ItemIndustry
 from app.db.models.item import Item
 from app.db.models.mailing import (
     Mailing,
+    MailingAttachment,
     MailingCompany,
     MailingItem,
     MailingLog,
@@ -30,6 +31,7 @@ __all__ = [
     "Industry",
     "ItemIndustry",
     "Mailing",
+    "MailingAttachment",
     "MailingRecipient",
     "MailingItem",
     "MailingCompany",

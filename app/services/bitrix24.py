@@ -120,6 +120,7 @@ async def send_email(
     to_name: str | None = None,
     subject: str,
     body_html: str,
+    attachments: list[dict[str, str]] | None = None,
 ) -> None:
     webhook_url = (settings.bitrix24_webhook_url or "").strip()
     if not webhook_url:
@@ -148,4 +149,9 @@ async def send_email(
             "DISABLE_SENDING_MESSAGE_COPY": "Y",
         },
     }
+    if attachments:
+        fields["FILES"] = [
+            {"fileData": [item["filename"], item["data_base64"]]}
+            for item in attachments
+        ]
     await _call(webhook_url, "crm.activity.add", {"fields": fields})

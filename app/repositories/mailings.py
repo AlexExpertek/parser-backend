@@ -5,7 +5,7 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
-from app.db.models import Company, Item, Mailing
+from app.db.models import Company, Item, Mailing, MailingAttachment
 
 ICU_COLLATION = "und-x-icu"
 
@@ -81,7 +81,11 @@ class MailingsRepository:
         stmt = (
             select(Mailing)
             .where(*conditions)
-            .options(selectinload(Mailing.items), selectinload(Mailing.companies))
+            .options(
+                selectinload(Mailing.items),
+                selectinload(Mailing.companies),
+                selectinload(Mailing.attachments),
+            )
             .order_by(ordering, tie_breaker)
             .offset(offset)
             .limit(limit)
@@ -96,13 +100,24 @@ class MailingsRepository:
                 selectinload(Mailing.recipients),
                 selectinload(Mailing.items),
                 selectinload(Mailing.companies),
+                selectinload(Mailing.attachments),
                 selectinload(Mailing.logs),
             )
         else:
             stmt = stmt.options(
-                selectinload(Mailing.items), selectinload(Mailing.companies)
+                selectinload(Mailing.items),
+                selectinload(Mailing.companies),
+                selectinload(Mailing.attachments),
             )
         return await self.session.scalar(stmt)
+
+    async def get_attachments_by_ids(
+        self, attachment_ids: list[int]
+    ) -> list[MailingAttachment]:
+        if not attachment_ids:
+            return []
+        stmt = select(MailingAttachment).where(MailingAttachment.id.in_(attachment_ids))
+        return list((await self.session.scalars(stmt)).all())
 
     async def get_items_by_ids(self, item_ids: list[int]) -> list[Item]:
         if not item_ids:

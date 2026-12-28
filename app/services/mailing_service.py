@@ -1,3 +1,5 @@
+import base64
+import binascii
 import re
 from datetime import UTC, date, datetime
 from html import escape
@@ -10,6 +12,7 @@ from app.db.models import (
     Company,
     Item,
     Mailing,
+    MailingAttachment,
     MailingCompany,
     MailingItem,
     MailingLog,
@@ -17,7 +20,7 @@ from app.db.models import (
 )
 from app.repositories.contacts import ContactRepository
 from app.repositories.mailings import MailingsRepository
-from app.schemas.mailing import MailingCreateRequest
+from app.schemas.mailing import MailingAttachmentUploadRequest, MailingCreateRequest
 from app.services.bitrix24 import (
     BITRIX_FROM_EMAIL,
     BITRIX_TO_EMAIL,
@@ -28,6 +31,8 @@ from app.services.bitrix24 import (
 )
 
 _SCRIPT_TAG_RE = re.compile(r"<\s*script[^>]*>.*?<\s*/\s*script\s*>", re.IGNORECASE | re.DOTALL)
+MAX_ATTACHMENT_SIZE = 10 * 1024 * 1024
+MAX_ATTACHMENTS = 10
 
 
 class MailingNotFoundError(LookupError):
@@ -89,10 +94,42 @@ class MailingService:
             raise MailingNotFoundError("Рассылка не найдена")
         return mailing
 
+    async def upload_attachment(
+        self, payload: MailingAttachmentUploadRequest
+    ) -> MailingAttachment:
+        filename = payload.filename.replace("\\", "/").split("/")[-1].strip()
+        if not filename:
+            raise MailingValidationError("Некорректное имя файла")
+        data_text = payload.data_base64.strip()
+        if data_text.startswith("data:") and "," in data_text:
+            data_text = data_text.split(",", 1)[1]
+        data_text = "".join(data_text.split())
+        try:
+            data = base64.b64decode(data_text, validate=True)
+        except (binascii.Error, ValueError) as exc:
+            raise MailingValidationError("Некорректные данные файла") from exc
+        if not data:
+            raise MailingValidationError("Файл пустой")
+        if len(data) > MAX_ATTACHMENT_SIZE:
+            raise MailingValidationError("Размер файла превышает 10 МБ")
+        content_type = payload.content_type.strip() if payload.content_type else None
+        attachment = MailingAttachment(
+            mailing_id=None,
+            filename=filename[:255],
+            content_type=content_type[:150] if content_type else None,
+            size=len(data),
+            data=data,
+        )
+        self.session.add(attachment)
+        await self.repo.commit()
+        await self.session.refresh(attachment)
+        return attachment
+
     async def create(self, payload: MailingCreateRequest, username: str) -> Mailing:
         recipients_rows = await self._build_recipients(payload.contact_ids, payload.emails)
         if payload.action == "send" and not recipients_rows:
             raise MailingValidationError("Выберите хотя бы одного получателя")
+        attachments_rows = await self._build_attachments(payload.attachment_ids, None)
         items_rows = await self._build_items(payload.item_ids)
         company_rows = await self._build_companies(payload.company_ids)
         mailing = Mailing(
@@ -107,6 +144,7 @@ class MailingService:
             recipients=recipients_rows,
             items=items_rows,
             companies=company_rows,
+            attachments=attachments_rows,
         )
         mailing.logs.append(
             MailingLog(
@@ -145,6 +183,7 @@ class MailingService:
         recipients_rows = await self._build_recipients(payload.contact_ids, payload.emails)
         if payload.action == "send" and not recipients_rows:
             raise MailingValidationError("Выберите хотя бы одного получателя")
+        attachments_rows = await self._build_attachments(payload.attachment_ids, mailing.id)
         items_rows = await self._build_items(payload.item_ids)
         company_rows = await self._build_companies(payload.company_ids)
         mailing.title = payload.title
@@ -157,6 +196,7 @@ class MailingService:
         mailing.items.extend(items_rows)
         mailing.companies.clear()
         mailing.companies.extend(company_rows)
+        mailing.attachments = attachments_rows
         mailing.recipients_count = len(recipients_rows)
         mailing.sent_count = 0
         mailing.error_count = 0
@@ -241,6 +281,32 @@ class MailingService:
             )
         return rows
 
+    async def _build_attachments(
+        self, attachment_ids: list[int], mailing_id: int | None
+    ) -> list[MailingAttachment]:
+        if not attachment_ids:
+            return []
+        if len(attachment_ids) > MAX_ATTACHMENTS:
+            raise MailingValidationError(
+                f"Можно прикрепить не более {MAX_ATTACHMENTS} файлов"
+            )
+        attachments = await self.repo.get_attachments_by_ids(attachment_ids)
+        by_id = {int(attachment.id): attachment for attachment in attachments}
+        missing = [value for value in attachment_ids if value not in by_id]
+        if missing:
+            raise MailingValidationError(
+                "Вложения не найдены: " + ", ".join(str(value) for value in missing)
+            )
+        rows: list[MailingAttachment] = []
+        for attachment_id in attachment_ids:
+            attachment = by_id[attachment_id]
+            if attachment.mailing_id is not None and attachment.mailing_id != mailing_id:
+                raise MailingValidationError(
+                    f"Вложение #{attachment_id} уже привязано к другой рассылке"
+                )
+            rows.append(attachment)
+        return rows
+
     async def _build_items(self, item_ids: list[int]) -> list[MailingItem]:
         if not item_ids:
             return []
@@ -296,6 +362,13 @@ class MailingService:
     async def _deliver(self, mailing: Mailing) -> None:
         mailing.started_at = datetime.now(UTC)
         body_html = self._build_body_html(mailing)
+        attachments_payload = [
+            {
+                "filename": attachment.filename,
+                "data_base64": base64.b64encode(attachment.data).decode("ascii"),
+            }
+            for attachment in mailing.attachments
+        ]
         sent_count = 0
         error_count = 0
         errors: list[str] = []
@@ -308,6 +381,7 @@ class MailingService:
                     to_name=recipient.name,
                     subject=mailing.subject,
                     body_html=body_html,
+                    attachments=attachments_payload,
                 )
             except BitrixError as exc:
                 error_text = str(exc)

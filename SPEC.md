@@ -67,7 +67,8 @@ WebSocket, экспорт, рассылки, роли, мониторинг) + f
 - Рассылки: раздел «Рассылки» с черновиками и отправкой через Битрикс24 (`crm.activity.add`).
   Получатели выбираются из найденных контактов (`contact_ids`) и/или задаются e-mail (`emails`,
   в UI по умолчанию отмечен `klavrenuk@yandex.ru`); отправитель в `MESSAGE_FROM` — `info@tdsm.ru`
-  (фактический ящик отправки определяется настройками портала Битрикс24); удалять можно только черновики.
+  (фактический ящик отправки определяется настройками портала Битрикс24). Можно прикреплять
+  файлы/презентации (до 10 файлов по 10 МБ) — они передаются в письмо через `FILES`; удалять можно только черновики.
 - Доступ в UI: вкладка «Логи» в карточке задачи и страница «Мониторинг» доступны только роли
   `superadmin`; на уровне backend API логов/мониторинга доступно любому аутентифицированному пользователю.
 - Запуск: ручной по API/кнопке; расписание — следующий этап.
@@ -90,9 +91,9 @@ WebSocket, экспорт, рассылки, роли, мониторинг) + f
 - Сессии источников (`source_sessions`) с шифрованием и форменной авторизацией через Playwright; загрузка/сохранение cookies для httpx и storage_state для браузера.
 - Экспорт CSV и XLSX.
 - Контакты: таблица `contacts`, сбор из найденных товаров (обход) и компаний (провайдеры поиска компаний и enrich Checko), дедупликация, API со списком/фильтрами и экспортом CSV/XLSX.
-- Рассылки: таблицы `mailings`/`mailing_recipients`/`mailing_items`/`mailing_companies`/`mailing_logs`,
+- Рассылки: таблицы `mailings`/`mailing_recipients`/`mailing_items`/`mailing_companies`/`mailing_logs`/`mailing_attachments`,
   черновики, отправка через Битрикс24 (webhook, `crm.activity.add`), получатели из контактов/e-mail,
-  снимки товаров и компаний (API), фильтры/сортировки, история.
+  вложения (файлы/презентации, `FILES`), снимки товаров и компаний (API), фильтры/сортировки, история.
 - Роли `admin`/`superadmin`, bootstrap обоих аккаунтов, refresh-JWT в HttpOnly-cookie, `/auth/refresh`, `/auth/logout`.
 - Мониторинг: `GET /monitoring/overview` (система, активные задачи, статистика, ошибки, объёмы, источники) и UI-страница для суперадмина.
 - Unit- и интеграционные тесты (pytest), `ruff`, `mypy`.
@@ -101,7 +102,7 @@ WebSocket, экспорт, рассылки, роли, мониторинг) + f
 
 - RAG/embeddings/LLM-генерация карточек товаров.
 - Полная интеграция с Битрикс24: маркетинговые кампании/сегменты, статусы доставки, лиды/компании. Сейчас реализованы отправка через дело CRM и выбор получателей из контактов/по e-mail; отдельный раздел «Контакты» и блок контактов в карточке компании в UI — на следующих этапах.
-- Генерация презентаций и вложений рассылки.
+- Генерация презентаций (загрузка готовых файлов и презентаций-вложений поддерживается).
 - Планировщик запусков по расписанию.
 - Frontend-репозиторий `parser-frontend` уже реализован отдельно (Vue 3 + Vite); изменения UI — в его репозитории.
 - Полноценная модель прав и управление пользователями (есть только роли `admin`/`superadmin`; API рассылок/логов/мониторинга не разграничивает их на backend).
@@ -290,9 +291,10 @@ WebSocket, экспорт, рассылки, роли, мониторинг) + f
 - Для `action=send` нужен хотя бы один получатель (`contact_ids` или `emails`), иначе `422` «Выберите хотя бы одного получателя». Для `draft` получатели необязательны.
 - Рассылка может содержать **товары и/или компании одновременно**: `item_ids` и `company_ids` независимы и необязательны (API поддерживает снимки; в UI формы эти блоки убраны). Поле `content_type` удалено миграцией `0009_drop_mailing_content_type`.
 - При сохранении товары и компании фиксируются снимками в `mailing_items` (имя, артикул, URL, характеристики) и `mailing_companies` (название, ИНН, сайт, регион, e-mail, телефоны); FK на исходные записи — `ON DELETE SET NULL`, снимки сохраняются.
-- Поля рассылки: `title` (обязательно), `subject` (обязательно), `body` (опционально), `action` (`draft` | `send`), `recipient_ids` (игнорируется), `contact_ids`, `emails`, `item_ids`, `company_ids`. Неизвестные ID контактов/товаров/компаний → `422`. `body` может быть HTML (редактор TipTap во frontend): если содержит HTML-теги, вставляется в письмо как HTML (теги `script` вырезаются), иначе экранируется и переносится в `<p>`/`<br>`.
+- Поля рассылки: `title` (обязательно), `subject` (обязательно), `body` (опционально), `action` (`draft` | `send`), `recipient_ids` (игнорируется), `contact_ids`, `emails`, `attachment_ids`, `item_ids`, `company_ids`. Неизвестные ID контактов/вложений/товаров/компаний → `422`. `body` может быть HTML (редактор TipTap во frontend): если содержит HTML-теги, вставляется в письмо как HTML (теги `script` вырезаются), иначе экранируется и переносится в `<p>`/`<br>`.
+- Вложения: `POST /mailings/attachments` `{filename, content_type?, data_base64}` (JWT) — декодирование base64 (допускается data-URL), имя очищается до basename, лимит 10 МБ, пустой/некорректный файл → `422`; создаётся запись `mailing_attachments` с `mailing_id=NULL`, возвращается `{id, filename, content_type, size, created_at}` (без содержимого). `attachment_ids` в `POST/PUT /mailings` привязывает вложения к рассылке: до 10 файлов, неизвестные ID или вложение другой рассылки → `422`; при `PUT` старые вложения черновика заменяются переданным списком. В ответах рассылки отдаются `attachments` (метаданные) и `attachments_count`.
 - Получатели сохраняются в `mailing_recipients`: из контактов — `bitrix_id="contact:<id>"`, имя = компания/контекст/e-mail; адреса из `emails` — `bitrix_id="hardcoded"` для `klavrenuk@yandex.ru` или `"manual"` для остальных; дубли по e-mail отбрасываются. В черновике получатели в статусе `pending`.
-- Отправка через Битрикс24 (`app/services/bitrix24.py`): webhook из `BITRIX24_WEBHOOK_URL` (scope `crm`), запросы `application/x-www-form-urlencoded`. `send_email(settings, to_email, to_name, subject, body_html)` для каждого получателя находит контакт по email (`crm.duplicate.findbycomm`), при отсутствии создаёт (`crm.contact.add`), получает ID пользователя вебхука (`profile`) и создаёт дело-письмо (`crm.activity.add`: `TYPE_ID=4`, `DIRECTION=2`, `COMPLETED=Y`, `OWNER_TYPE_ID=3`, `COMMUNICATIONS` с email, `SETTINGS.MESSAGE_FROM="Ступинский Торговый Дом <info@tdsm.ru>"`, `DISABLE_SENDING_MESSAGE_COPY=Y`). REST 3.0 `mail.message.send` на self-hosted портале недоступен (`ERROR_METHOD_NOT_FOUND`). Тело письма — HTML из текста рассылки и снимков товаров/компаний.
+- Отправка через Битрикс24 (`app/services/bitrix24.py`): webhook из `BITRIX24_WEBHOOK_URL` (scope `crm`), запросы `application/x-www-form-urlencoded`. `send_email(settings, to_email, to_name, subject, body_html, attachments)` для каждого получателя находит контакт по email (`crm.duplicate.findbycomm`), при отсутствии создаёт (`crm.contact.add`), получает ID пользователя вебхука (`profile`) и создаёт дело-письмо (`crm.activity.add`: `TYPE_ID=4`, `DIRECTION=2`, `COMPLETED=Y`, `OWNER_TYPE_ID=3`, `COMMUNICATIONS` с email, `SETTINGS.MESSAGE_FROM="Ступинский Торговый Дом <info@tdsm.ru>"`, `DISABLE_SENDING_MESSAGE_COPY=Y`, при наличии вложений — `FILES` = `[{"fileData": [filename, base64]}]`). REST 3.0 `mail.message.send` на self-hosted портале недоступен (`ERROR_METHOD_NOT_FOUND`). Тело письма — HTML из текста рассылки и снимков товаров/компаний.
 - Создание/обновление с `action=send`: синхронно отправляется письмо каждому получателю; статусы и `error` пишутся по каждому получателю, обновляются `sent_count`, `error_count`, `error_message`, `started_at`, `finished_at`, `mailing_logs`. Если отправлено хотя бы одно письмо — рассылка `completed` (частичные ошибки → `error_count > 0` и `error_message`); если не ушло ни одно письмо — `failed`, API возвращает `502` (запись остаётся в БД). При отправке черновика через `PUT` и полной ошибке статус возвращается в `draft` (можно повторить).
 - Редактировать и удалять можно только черновики (`status=draft`); для `completed`/`failed` рассылки `PUT`/`DELETE` возвращают `409`.
 - В Битриксе каждое письмо видно как «Исходящее письмо» в таймлайне соответствующего контакта (создаётся по e-mail); фактический ящик отправки определяется настройками портала (на рабочем портале письма уходят с `marketolog@tdsm.ru`, несмотря на `MESSAGE_FROM` с `info@tdsm.ru`). Статус доставки не отслеживается: `crm.activity.add` подтверждает создание дела и отправку (`IS_MESSAGE_SENT`).
@@ -352,7 +354,7 @@ Application: AuthService, RunService, PipelineService, EventBus, ExportService
 
 - **`app/api`** — тонкие роутеры, зависимости (`get_current_user`, сессия БД, Redis, ARQ pool).
 - **`app/ws`** — WebSocket-роутер, snapshot, подписка на Redis Pub/Sub, обработка команд, forward событий.
-- **`app/services`** — бизнес-логика и оркестрация. `CompanySearchService` оркестрирует провайдеров компаний через реестр `company_providers.py` (`CheckoProvider`, `CatalogProvider` для ProductCenter/Производитель.рф, `GoogleProvider`); общие функции разбора карточек сайтов и HTTP-клиент — в `site_parsing.py`; `IndustryService` отвечает за дерево сфер, ручную привязку и батч-пересчёт товаров; `ExportService` — CSV/XLSX с экранированием формул; `ContactRepository` — контакты (список/фильтры/экспорт, дедупликация `add_unique`), контакты собираются в `PipelineService` (по товарам) и `CompanySearchService`/`CompanyService` (по компаниям); `MailingService` — рассылки (получатели из `contact_ids`/`emails`, снимки товаров/компаний, сборка HTML-письма, отправка каждому получателю через `bitrix24.send_email`, статусы и логи); `bitrix24.py` — клиент Битрикс24 (webhook, `crm.activity.add`); `MonitoringService` — сводка состояния системы и парсера для `/monitoring/overview`.
+- **`app/services`** — бизнес-логика и оркестрация. `CompanySearchService` оркестрирует провайдеров компаний через реестр `company_providers.py` (`CheckoProvider`, `CatalogProvider` для ProductCenter/Производитель.рф, `GoogleProvider`); общие функции разбора карточек сайтов и HTTP-клиент — в `site_parsing.py`; `IndustryService` отвечает за дерево сфер, ручную привязку и батч-пересчёт товаров; `ExportService` — CSV/XLSX с экранированием формул; `ContactRepository` — контакты (список/фильтры/экспорт, дедупликация `add_unique`), контакты собираются в `PipelineService` (по товарам) и `CompanySearchService`/`CompanyService` (по компаниям); `MailingService` — рассылки (получатели из `contact_ids`/`emails`, загрузка и привязка вложений, снимки товаров/компаний, сборка HTML-письма, отправка каждому получателю через `bitrix24.send_email` с `FILES`, статусы и логи); `bitrix24.py` — клиент Битрикс24 (webhook, `crm.activity.add`); `MonitoringService` — сводка состояния системы и парсера для `/monitoring/overview`.
 - **`app/parser`** — независимый доменный слой парсинга.
 - **`app/repositories`** — доступ к данным.
 - **`app/db`** — engine/session (async SQLAlchemy + asyncpg), ORM-модели, enums.
@@ -432,6 +434,9 @@ Application: AuthService, RunService, PipelineService, EventBus, ExportService
 ### `mailing_logs`
 `id`, `mailing_id` FK CASCADE, `level`, `message`, `created_at`.
 
+### `mailing_attachments`
+`id`, `mailing_id` FK CASCADE (nullable — до привязки к рассылке), `filename`, `content_type`, `size`, `data` BYTEA, `created_at`. Миграция `0012_mailing_attachments`. В ответах API `data` не отдаётся; при отправке содержимое кодируется в base64 для `crm.activity.add` → `FILES`.
+
 ### `source_sessions`
 `id`, `source_id` FK CASCADE unique, `payload_encrypted` (зашифрованный JSON: `storage_state`, `http_cookies`), `status`, `expires_at`, `created_at`, `updated_at`.
 
@@ -490,11 +495,12 @@ Application: AuthService, RunService, PipelineService, EventBus, ExportService
 | GET | `/monitoring/overview` | Сводка мониторинга: `generated_at`, `system`, `active_tasks`, `stats_24h`, `stats_7d`, `recent_errors`, `volumes`, `sources` (см. 4.14) |
 | GET | `/contacts?run_id&company_id&q&source_type&email_only&limit&offset` | Список контактов с фильтрами (`q` — e-mail/домен/компания/контекст/URL, `email_only` — только с e-mail); `{items, total, limit, offset}`, элементы с `company_name` |
 | GET | `/contacts/export?run_id&company_id&q&source_type&email_only&format=csv\|xlsx` | Файл экспорта контактов (`contacts.csv`/`contacts.xlsx`) |
+| POST | `/mailings/attachments` | Загрузить вложение: `{filename, content_type?, data_base64}` (base64/data-URL, до 10 МБ); 201 `{id, filename, content_type, size, created_at}`; 422 при некорректном/пустом файле |
 | GET | `/mailings/recipients` | Захардкоженный получатель `klavrenuk@yandex.ru` (`bitrix_id="hardcoded"`) |
-| GET | `/mailings?q&status&content&created_by&date_from&date_to&sort_by&sort_order&limit&offset` | Список рассылок (`content`: `products` / `companies` / `both`); `{items, total, limit, offset}` |
-| POST | `/mailings` | Создать рассылку: `{title, subject, body?, contact_ids?, emails?, item_ids?, company_ids?, action: "draft" \| "send"}`; `recipient_ids` игнорируется; для `send` нужен хотя бы один получатель (`contact_ids`/`emails`); при `send` — отправка через Битрикс24 каждому получателю; 201 `MailingDetailResponse`; 422 при неизвестных ID/контакте без e-mail/некорректном e-mail; 502 если не ушло ни одно письмо (рассылка сохраняется как `failed`) |
-| GET | `/mailings/{id}` | Карточка рассылки с получателями, товарами, компаниями и логами; 404 если нет |
-| PUT | `/mailings/{id}` | Полное обновление рассылки теми же полями; только для черновика (`draft`), иначе 409; 404/422; при `send` — отправка через Битрикс24, полная ошибка → 502 (статус остаётся `draft`) |
+| GET | `/mailings?q&status&content&created_by&date_from&date_to&sort_by&sort_order&limit&offset` | Список рассылок (`content`: `products` / `companies` / `both`); `{items, total, limit, offset}`; в элементах `attachments_count` |
+| POST | `/mailings` | Создать рассылку: `{title, subject, body?, contact_ids?, emails?, attachment_ids?, item_ids?, company_ids?, action: "draft" \| "send"}`; `recipient_ids` игнорируется; для `send` нужен хотя бы один получатель (`contact_ids`/`emails`); при `send` — отправка через Битрикс24 каждому получателю с вложениями (`FILES`); 201 `MailingDetailResponse` (с `attachments`, `attachments_count`); 422 при неизвестных ID/контакте без e-mail/некорректном e-mail/вложении другой рассылки; 502 если не ушло ни одно письмо (рассылка сохраняется как `failed`) |
+| GET | `/mailings/{id}` | Карточка рассылки с получателями, товарами, компаниями, вложениями (метаданные) и логами; 404 если нет |
+| PUT | `/mailings/{id}` | Полное обновление рассылки теми же полями (включая `attachment_ids`: старые вложения черновика заменяются); только для черновика (`draft`), иначе 409; 404/422; при `send` — отправка через Битрикс24, полная ошибка → 502 (статус остаётся `draft`) |
 | DELETE | `/mailings/{id}` | Удалить черновик; 204; 404 если нет; 409 если рассылка не черновик |
 
 Ограничения пагинации: `limit` для `/runs` 1–100, для items 1–500, для contacts 1–500, для рассылок 1–100, offset ≥ 0, логи 1–1000.
@@ -688,7 +694,7 @@ uv run playwright install chromium   # один раз, при необходи�
 
 - `/api/v1/health`, `/api/v1/health/ready`
 - Swagger `/docs`
-- `alembic upgrade head` применяет миграции `0001_initial` … `0011_contacts` (включая `0007_mailings`, `0008_mailing_companies`, `0009_drop_mailing_content_type`, `0010_add_user_role`, `0011_contacts`).
+- `alembic upgrade head` применяет миграции `0001_initial` … `0012_mailing_attachments` (включая `0007_mailings`, `0008_mailing_companies`, `0009_drop_mailing_content_type`, `0010_add_user_role`, `0011_contacts`, `0012_mailing_attachments`).
 
 ---
 
@@ -707,7 +713,7 @@ uv run playwright install chromium   # один раз, при необходи�
 - конфиг источников (`auth`), схемы `SourceCreateRequest`/`SourceUpdateRequest`, `source_to_config`;
 - классификатор сфер (`test_industry_classifier.py`): лемматизация, выбор самой глубокой сферы, отбрасывание предка при совпадении с потомком, несколько лидеров, выбор по числу совпадений, пустой результат;
 - Google Custom Search (`test_google_search.py`): запрос и фильтрация хостов, клиент (параметры запроса, дневной лимит в Redis, отсутствие ключей), парсинг карточки сайта, провайдер (повтор упавшего домена, пропуск уже обработанного);
-- клиент Битрикс24 (`test_bitrix24.py`): отправитель `info@tdsm.ru`, передача любого получателя (`to_email`/`to_name`), поиск/создание контакта, поля `crm.activity.add`, ошибки при отсутствии webhook/ответе Битрикса, form-urlencoded-кодирование вложенных полей.
+- клиент Битрикс24 (`test_bitrix24.py`): отправитель `info@tdsm.ru`, передача любого получателя (`to_email`/`to_name`), поиск/создание контакта, поля `crm.activity.add` (включая `FILES` с `fileData: [filename, base64]`), ошибки при отсутствии webhook/ответе Битрикса, form-urlencoded-кодирование вложенных полей.
 
 ### Интеграционные тесты API
 
@@ -717,7 +723,7 @@ uv run playwright install chromium   # один раз, при необходи�
 - зависимости `get_session`, `get_settings`, `get_redis`, `get_arq_pool` переопределяются; Redis и ARQ-очередь — фейки (без реального worker и Redis);
 - авторизация: `POST /auth/login` (200/401), `/auth/me` (возвращает `role`), доступ без токена/с неверным токеном → 401;
 - контакты: `GET /contacts` (фильтры `run_id`, `q`, `source_type`, `email_only`, пагинация, `company_name`), экспорт CSV/XLSX с фильтрами и экранированием formula injection, 401 без токена; сбор контактов проверяется в тестах pipeline (`source_type=product`) и поиска компаний (`catalog`);
-- рассылки: создание/список/карточка/обновление/удаление, фильтры и сортировки, снимки товаров и компаний через API, получатели из `contact_ids` и `emails` (дедупликация по e-mail, `contact:<id>`/`hardcoded`/`manual`), валидация (нет получателя, некорректный e-mail, неизвестный контакт, контакт без e-mail, неизвестные ID товаров/компаний → `422`), редактирование и удаление только черновиков, отправка через мок `send_email` каждому получателю, частичная ошибка → `completed` с `error_count > 0`, полная ошибка → `502`/`failed` (черновик при `PUT` остаётся `draft`);
+- рассылки: создание/список/карточка/обновление/удаление, фильтры и сортировки, снимки товаров и компаний через API, получатели из `contact_ids` и `emails` (дедупликация по e-mail, `contact:<id>`/`hardcoded`/`manual`), валидация (нет получателя, некорректный e-mail, неизвестный контакт, контакт без e-mail, неизвестные ID товаров/компаний/вложений → `422`), редактирование и удаление только черновиков, отправка через мок `send_email` каждому получателю, частичная ошибка → `completed` с `error_count > 0`, полная ошибка → `502`/`failed` (черновик при `PUT` остаётся `draft`); вложения: загрузка base64/data-URL (basename, размер, без содержимого в ответе), некорректный base64 → `422`, привязка `attachment_ids` к рассылке и черновику, запрет чужого вложения → `422`, передача base64-вложений в мок `send_email` (`attachments`) и `attachments_count` в списке;
 - источники: `POST /sources` (201, дубликат `key` → 409, невалидный payload → 422), `GET /sources`, `GET /sources/{id}`, `PUT /sources/{id}`, `DELETE /sources/{id}` (204); удаление источника с существующими `pages`/`items` → 409 (защита истории);
 - настройки поиска: seed v1 при `GET /search-settings`, `PUT` создаёт новую активную версию, `GET /history` содержит все версии, `POST /{version}/restore` создаёт новую версию, `POST /preview` возвращает совпадение/скоринг, пустые правила → 422; все эндпоинты защищены JWT;
 - запуски: `POST /runs` (201, задача помещается в фейковый ARQ pool, в `params` сохраняются `search_config` и версия словаря), `GET /runs`, `GET /runs/{id}`, `POST /runs/{id}/cancel` (в т.ч. отмена завершённой задачи не выставляет Redis-ключ);
@@ -741,7 +747,7 @@ uv run playwright install chromium   # один раз, при необходи�
 
 ### Запуск проверок
 
-- `uv run pytest -q` — требует PostgreSQL из `.env` для интеграционных тестов (всего 82 теста); unit-тесты можно запустить отдельно `uv run pytest -q -m "not integration"`;
+- `uv run pytest -q` — требует PostgreSQL из `.env` для интеграционных тестов (всего 83 теста); unit-тесты можно запустить отдельно `uv run pytest -q -m "not integration"`;
 - `uv run ruff check .`;
 - `uv run mypy app` (strict-ish настройки, `ignore_missing_imports=true`).
 
@@ -773,7 +779,7 @@ E2E-тесты в браузере и CI пока вне текущего эта
 - **JWT и роли:** все административные эндпоинты защищены JWT (`get_current_user`); добавлены роли `admin`/`superadmin` (миграция `0010_add_user_role`), аккаунты `admin/admin` и `superadmin/0757`. На backend разграничения прав по ролям нет; роли используются в UI (логи в карточке задачи и страница мониторинга — только `superadmin`).
 - **Refresh-token авторизация:** при входе с `remember=true` выдаётся refresh-JWT (30 суток) в HttpOnly-cookie `pf_refresh_token`; `POST /auth/refresh` обновляет access-token и cookie, `POST /auth/logout` удаляет cookie. Пароль в `localStorage` не хранится (старый ключ `pf_remembered_login` очищается на frontend).
 - **Контакты:** таблица `contacts` (миграция `0011_contacts`), сбор e-mail/телефонов из найденных товаров (обход, `source_type=product`) и компаний (Checko/Google/каталоги/enrich), дедупликация, API `GET /contacts` с фильтрами (`q`, `source_type`, `email_only`, `run_id`, `company_id`) и экспорт CSV/XLSX.
-- **Рассылки:** добавлены таблицы `mailings`, `mailing_recipients`, `mailing_items`, `mailing_companies`, `mailing_logs` (миграции `0007`–`0009`); в одной рассылке допустимы и товары, и компании одновременно (`content_type` удалён); получатели — выбранные контакты (`contact_ids`) и/или e-mail (`emails`, в UI по умолчанию `klavrenuk@yandex.ru`), отправка через Битрикс24 (`crm.activity.add`, `MESSAGE_FROM` — `info@tdsm.ru`) каждому получателю, частичная ошибка → `completed` с `error_count > 0`, полная → `failed`/`502`; редактировать/удалять можно только черновики.
+- **Рассылки:** добавлены таблицы `mailings`, `mailing_recipients`, `mailing_items`, `mailing_companies`, `mailing_logs` (миграции `0007`–`0009`) и `mailing_attachments` (миграция `0012_mailing_attachments`); в одной рассылке допустимы и товары, и компании одновременно (`content_type` удалён); получатели — выбранные контакты (`contact_ids`) и/или e-mail (`emails`, в UI по умолчанию `klavrenuk@yandex.ru`), отправка через Битрикс24 (`crm.activity.add`, `MESSAGE_FROM` — `info@tdsm.ru`) каждому получателю, вложения (до 10 файлов по 10 МБ) передаются в `FILES`, частичная ошибка → `completed` с `error_count > 0`, полная → `failed`/`502`; редактировать/удалять можно только черновики.
 - **Мониторинг:** `GET /monitoring/overview` и UI-страница `/monitoring` только для `superadmin` (без автообновления); worker публикует health-check `arq:queue:health-check` раз в 30 секунд.
 - **История версий:** да, лёгкая (снимки конфига с версией/автором/комментарием и восстановлением), без сложного diff.
 - **Ветка:** `feature/parser-mvp`; push — только по явной команде пользователя.
@@ -789,21 +795,21 @@ E2E-тесты в браузере и CI пока вне текущего эта
 - **RAG, полная интеграция с Битрикс24 (маркетинговые кампании, статусы доставки), планировщик** сознательно отложены; отправка рассылок через Битрикс24 (`crm.activity.add`, получатели из контактов/e-mail) уже реализована; архитектура оставляет точки расширения (`services`, задачи ARQ, новые таблицы/модули).
 - **Из реальных источников ChemPort.Ru дал релевантные товары/новости**; остальные требуют настройки селекторов/стартовых страниц или большего лимита страниц. Текущий HTML-фолбэк может выдавать новостные/информационные страницы как «товар» — для точности нужны адаптеры/селекторы.
 - **Баг generic-экстрактора:** при наличии `meta description` описание игнорировало видимый текст, из-за чего ключевые слова в теле страницы не находились. Исправлено: meta/og description + видимый текст до 5000 символов; добавлен тест.
-- Текущая проверка качества поиска: для алюминиевых источников нужны селекторы карточек товаров; для компаний по ОКВЭД 23.20 уже работают каталоги ProductCenter/Производитель.рф (15 компаний в задаче #16) и Checko после добавления `CHECKO_API_KEY`. В карточке задачи во frontend вкладка «Логи» доступна только `superadmin`; обычный `admin` видит только результаты («Компании»/«Товары задачи»).
+- Текущая проверка качества поиска: для алюминиевых источников нужны селекторы карточек товаров; для компаний по ОКВЭД 23.20 уже работают каталоги ProductCenter/Производитель.рф (15 компаний в задаче #16) и Checko после добавления `CHECKO_API_KEY`. В карточке задачи во frontend вкладка «Логи» доступна только `superadmin`; обычный `admin` видит только контакты задачи.
 
 ### Текущее состояние на 28.12.2026
 
 - Backend и SPA-админка `parser-frontend` (Vue 3 + Vite) реализованы и интегрированы; frontend использует реальную JWT/refresh-авторизацию, REST API, WebSocket и экспорт.
 - Локально запущены PostgreSQL 18 (:5433), Redis (:6379), uvicorn API (:8000) и ARQ worker; health/ready — ok.
-- Применены миграции `0001`–`0011` (`0005_industries`, `0006_industry_manual_flags`, `0007_mailings`, `0008_mailing_companies`, `0009_drop_mailing_content_type`, `0010_add_user_role`, `0011_contacts`); источники управляются через UI (CRUD), добавлены алюминиевые источники (Метапром, КУМЗ, РУСАЛ, Металлсервис, РЕАЛИТ, Алюмет). В локальную БД загружено дерево сфер из 12 отраслей и 48 подкатегорий (без ключевых слов).
+- Применены миграции `0001`–`0012` (`0005_industries`, `0006_industry_manual_flags`, `0007_mailings`, `0008_mailing_companies`, `0009_drop_mailing_content_type`, `0010_add_user_role`, `0011_contacts`, `0012_mailing_attachments`); источники управляются через UI (CRUD), добавлены алюминиевые источники (Метапром, КУМЗ, РУСАЛ, Металлсервис, РЕАЛИТ, Алюмет). В локальную БД загружено дерево сфер из 12 отраслей и 48 подкатегорий (без ключевых слов).
 - Реализованы сферы (отрасли): дерево, `keywords`, автоклассификация товаров при парсинге и пересчёт существующих товаров, ручная привязка в карточке товара, фильтр товаров/экспорта по сфере с подкатегориями, колонка «Сферы» в экспорте. В локальной БД сфера «алюминий» после пересчёта содержит 50 товаров.
 - Поиск компаний (`kind=company_search`) поддерживает четырёх провайдеров: Checko API (по ОКВЭД и регионам, лимит 100 запросов/сутки), ProductCenter и Производитель.рф (sitemap + карточки по ключевым словам), Google Custom Search JSON API (по ключевым словам, лимит 100 запросов/сутки; для работы нужны `GOOGLE_API_KEY` и `GOOGLE_CSE_CX`). Ошибка одного провайдера логируется и не останавливает остальных.
 - Контакты и сайт компании догружаются из Checko по кнопке (`/company`, 1 запрос), из сайта компании создаётся источник парсера.
 - Реализованы контакты: таблица `contacts`, сбор из найденных товаров (`product`) и компаний (`company_site`/`checko`/`catalog`), фильтры и экспорт CSV/XLSX; в карточке задачи показываются контакты задачи («Компаний: N · Контактов: M», источник, контекст/URL) с поиском, фильтром источника, «Только e-mail» и экспортом.
-- Реализованы рассылки: черновики и реальная отправка через Битрикс24 (`crm.activity.add`, webhook со scope `crm` в `BITRIX24_WEBHOOK_URL`); получатели — найденные контакты (`contact_ids`) и/или адреса `emails` (в UI по умолчанию отмечен `klavrenuk@yandex.ru`), отправитель в `MESSAGE_FROM` — `info@tdsm.ru` (фактически письма уходят с ящика портала — на рабочем портале `marketolog@tdsm.ru`); форма рассылки без блоков товаров/компаний (API-снимки сохранены), фильтры/сортировки, страница карточки; удаление и редактирование только черновиков; частичная ошибка → `completed` с `error_count > 0`, полная → `failed`/`502`.
+- Реализованы рассылки: черновики и реальная отправка через Битрикс24 (`crm.activity.add`, webhook со scope `crm` в `BITRIX24_WEBHOOK_URL`); получатели — найденные контакты (`contact_ids`) и/или адреса `emails` (в UI по умолчанию отмечен `klavrenuk@yandex.ru`), отправитель в `MESSAGE_FROM` — `info@tdsm.ru` (фактически письма уходят с ящика портала — на рабочем портале `marketolog@tdsm.ru`); форма рассылки без блоков товаров/компаний (API-снимки сохранены), с HTML-редактором текста (TipTap) и вложениями (drag&drop, файлы/презентации до 10 МБ, до 10 файлов; в Битрикс уходят через `FILES`), фильтры/сортировки, страница карточки; удаление и редактирование только черновиков; частичная ошибка → `completed` с `error_count > 0`, полная → `failed`/`502`. Живой тест вложения: письмо с `test-attachment.txt` отправлено, в Битриксе дело №323 с файлом, `IS_MESSAGE_SENT: true`.
 - Добавлены роли `admin` и `superadmin` (`superadmin/0757` создаётся при старте), refresh-JWT в HttpOnly-cookie по галочке «Сохранить вход», `/auth/refresh` и `/auth/logout`.
 - В карточке задачи суперадмин видит вкладку «Логи» (история + live WebSocket); обычный `admin` логов на UI не видит. Добавлена страница «Мониторинг» (`/monitoring`, внизу меню, только `superadmin`, без автообновления) и endpoint `/monitoring/overview`.
-- Автотесты backend: **82 теста** (unit + интеграционные: API на тестовой схеме PostgreSQL, Pipeline на локальном HTTP-стенде, компании/Checko/каталоги/Google, сферы, контакты, рассылки/Битрикс24, экспорт, конкурентные операции); запуск проверок — по явной просьбе.
+- Автотесты backend: **83 теста** (unit + интеграционные: API на тестовой схеме PostgreSQL, Pipeline на локальном HTTP-стенде, компании/Checko/каталоги/Google, сферы, контакты, рассылки/Битрикс24/вложения, экспорт, конкурентные операции); запуск проверок — по явной просьбе.
 
 ---
 
@@ -816,7 +822,7 @@ E2E-тесты в браузере и CI пока вне текущего эта
 4. **Планировщик:** запуск по расписанию (ARQ cron/APScheduler) без изменения API/парсера.
 5. **RAG:** embeddings, векторный индекс, генерация карточек товаров через LLM, валидация и ссылки на источник.
 6. **Битрикс24:** webhook (scope `crm`) и отправка писем реализованы (`crm.activity.add`, произвольный e-mail); далее — лиды/контакты/компании, поля товара, сегменты, маркетинговые кампании.
-7. **Рассылка:** отправка e-mail через Битрикс24 нескольким получателям (контакты из задач и/или e-mail) реализована; далее — статусы доставки, вложения/презентация, подключение ящика-отправителя `info@tdsm.ru`.
+7. **Рассылка:** отправка e-mail через Битрикс24 нескольким получателям (контакты из задач и/или e-mail) и вложения (файлы/презентации до 10 МБ) реализованы; далее — статусы доставки, генерация презентаций, подключение ящика-отправителя `info@tdsm.ru`.
 7a. **Контакты:** отдельный раздел «Контакты» и блок контактов в карточке компании (пункты 1–2 плана UI), привязка контактов к сферам и компаниям при необходимости.
 8. **Продакшен:** всё в Docker Compose, HTTPS/reverse proxy, смена секретов, бэкапы, внешний мониторинг/алерты, масштабирование worker'ов.
 
@@ -833,6 +839,7 @@ E2E-тесты в браузере и CI пока вне текущего эта
 - Refresh-токены stateless: нет серверного списка отозванных токенов/ротации с инвалидацией; отзыв — удаление cookie при logout/истечении или смена `JWT_SECRET`.
 - Рассылки: получатели — контакты из задач и/или e-mail (в UI по умолчанию отмечен `klavrenuk@yandex.ru`), отправитель в `MESSAGE_FROM` — `info@tdsm.ru`; фактический ящик отправки определяет портал Битрикс24 (на рабочем портале письма уходят с `marketolog@tdsm.ru`). Отправка синхронная; статус доставки не отслеживается (`crm.activity.add` подтверждает создание дела и отправку, `IS_MESSAGE_SENT`); маркетинговые рассылки/сегменты Битрикс24 не используются. Секрет вебхука хранится в `.env`.
 - Контакты: при обходе источников контакты собираются только с найденных товаров (прошедших фильтр словаря и дедупликацию), а не со всех страниц; при поиске компаний из Checko e-mail в списке компаний обычно отсутствуют — контакты появляются после enrich или от провайдеров Google/каталогов. Отдельная страница «Контакты» и блок контактов в карточке компании пока не реализованы (только карточка задачи и API).
+- Вложения рассылки: лимит 10 МБ на файл и 10 файлов, содержимое хранится в PostgreSQL (`mailing_attachments.data` BYTEA) и передаётся в Битрикс base64 в `FILES` (ограничения размера запроса/почтового ящика Битрикса могут быть строже); загруженные, но не привязанные к рассылке вложения остаются в таблице (очистка сирот не реализована).
 - Секреты по умолчанию (`admin/admin`, `superadmin/0757`, dev JWT, пароль БД `1`) не предназначены для продакшена; cookie refresh в локальном HTTP работает с `Secure=false`, в продакшене нужно `REFRESH_COOKIE_SECURE=true` (и `SameSite=None` при cross-site).
 - E2E-тесты в реальном браузере и CI пока не автоматизированы; интеграционные тесты API/Pipeline требуют доступного PostgreSQL (используется отдельная временная схема) и не запускают реальный ARQ/Redis.
 - События WebSocket не буферизуются для переподключившихся клиентов: доступны snapshot и REST-логи; live-события, пропущенные до подключения, не воспроизводятся.

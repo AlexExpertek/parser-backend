@@ -10,6 +10,8 @@ from app.db.models import User
 from app.db.session import get_session
 from app.schemas.mailing import (
     BitrixRecipientResponse,
+    MailingAttachmentResponse,
+    MailingAttachmentUploadRequest,
     MailingCreateRequest,
     MailingDetailResponse,
     MailingListResponse,
@@ -34,6 +36,26 @@ async def list_bitrix_recipients(
         BitrixRecipientResponse.model_validate(contact)
         for contact in MailingService.list_bitrix_recipients()
     ]
+
+
+@router.post(
+    "/attachments",
+    response_model=MailingAttachmentResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+async def upload_mailing_attachment(
+    payload: MailingAttachmentUploadRequest,
+    session: AsyncSession = Depends(get_session),
+    settings: Settings = Depends(get_settings),
+    _: User = Depends(get_current_user),
+) -> MailingAttachmentResponse:
+    try:
+        attachment = await MailingService(session, settings).upload_attachment(payload)
+    except MailingValidationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)
+        ) from exc
+    return MailingAttachmentResponse.model_validate(attachment)
 
 
 @router.get("", response_model=MailingListResponse)

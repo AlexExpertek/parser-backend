@@ -24,6 +24,7 @@ class MailingCreateRequest(BaseModel):
     recipient_ids: list[int] = Field(default_factory=list)
     contact_ids: list[int] = Field(default_factory=list)
     emails: list[str] = Field(default_factory=list)
+    attachment_ids: list[int] = Field(default_factory=list)
     item_ids: list[int] = Field(default_factory=list)
     company_ids: list[int] = Field(default_factory=list)
     action: Literal["send", "draft"] = "send"
@@ -36,7 +37,7 @@ class MailingCreateRequest(BaseModel):
         cleaned = value.strip()
         return cleaned or None
 
-    @field_validator("recipient_ids", "contact_ids", "item_ids", "company_ids")
+    @field_validator("recipient_ids", "contact_ids", "attachment_ids", "item_ids", "company_ids")
     @classmethod
     def clean_ids(cls, values: list[int]) -> list[int]:
         result: list[int] = []
@@ -67,6 +68,24 @@ class MailingCreateRequest(BaseModel):
         if self.action == "send" and not (self.contact_ids or self.emails):
             raise ValueError("Выберите хотя бы одного получателя")
         return self
+
+
+class MailingAttachmentUploadRequest(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+
+    filename: str = Field(min_length=1, max_length=255)
+    content_type: str | None = Field(default=None, max_length=150)
+    data_base64: str = Field(min_length=1)
+
+
+class MailingAttachmentResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    filename: str
+    content_type: str | None = None
+    size: int
+    created_at: datetime
 
 
 class MailingRecipientResponse(BaseModel):
@@ -136,12 +155,14 @@ class MailingResponse(BaseModel):
     error_message: str | None = None
     items_count: int = 0
     companies_count: int = 0
+    attachments_count: int = 0
 
 
 class MailingDetailResponse(MailingResponse):
     recipients: list[MailingRecipientResponse] = Field(default_factory=list)
     items: list[MailingItemResponse] = Field(default_factory=list)
     companies: list[MailingCompanyResponse] = Field(default_factory=list)
+    attachments: list[MailingAttachmentResponse] = Field(default_factory=list)
     logs: list[MailingLogResponse] = Field(default_factory=list)
 
 

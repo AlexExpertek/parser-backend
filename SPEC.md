@@ -42,7 +42,7 @@ WebSocket, экспорт, рассылки, роли, мониторинг) + f
   РЕАЛИТ, Алюмет) загружается в БД при первом запуске; дальше источники управляются через
   REST API и UI (создание, редактирование, включение/отключение, удаление с защитой истории).
   Ключ источника (`key`) — технический уникальный идентификатор: при создании через API/UI его можно не передавать, он генерируется автоматически из домена `base_url` (например, `https://www.realit.ru/` → `realit`), иначе транслитом из `name` (`Стройка` → `stroyka`), при совпадении добавляется суффикс `-2`, `-3`…; явно переданный `key` валидируется и при дубле даёт `409`. При обновлении без `key` ключ источника сохраняется.
-- Компании: отдельная задача `company_search` ищет организации через четырёх провайдеров:
+- Компании: задача `company_search` ищет организации через четырёх провайдеров:
   **Checko API** (по кодам ОКВЭД и регионам; бесплатный тариф — 100 запросов/сутки, счётчик в Redis),
   **ProductCenter** и **Производитель.рф** (sitemap + карточки каталогов по ключевым словам, транслитерация slug),
   **Google Custom Search JSON API** (по ключевым словам, запросы вида `<слово> производитель`; 100 запросов/сутки,
@@ -51,6 +51,14 @@ WebSocket, экспорт, рассылки, роли, мониторинг) + f
   (`CheckoProvider`, `CatalogProvider`, `GoogleProvider`). Результаты сохраняются в `companies` с дедупликацией
   по ИНН/домену/названию (case-insensitive для кириллицы) и связью с задачей (`run_companies`); контакты и сайт Checko
   догружаются по кнопке (`/company`, 1 запрос), затем из сайта компании создаётся источник парсера.
+  Если для Checko/Google не заданы ключи (`CHECKO_API_KEY`, `GOOGLE_API_KEY`/`GOOGLE_CSE_CX`), провайдер пропускается с предупреждением в логе (без ошибки).
+- Полный сбор (`kind=full`): одна задача объединяет обход всех включённых источников (как `crawl`) и поиск компаний по всем
+  провайдерам в одном `run_id` (`FullRunService`: сначала `PipelineService`, затем `CompanySearchService`). По умолчанию
+  для поиска компаний используются `providers=["checko","productcenter","proizvoditel_rf","google"]`,
+  `okved_codes=["24.42","23.99"]`, `keywords=["алюминий","теплоизоляция","утеплитель","минеральная вата"]`,
+  `regions=[]` (вся Россия), `active_only=true`; через `company_search` в `POST /runs` параметры можно переопределить.
+  Товары, компании и контакты попадают в общую задачу; ошибка источника/провайдера логируется и не останавливает остальных,
+  отмена учитывается между этапами, статус задачи фиксируется один раз в конце.
 - Сферы (отрасли): дерево сфер любой глубины с ключевыми словами; товары связываются со сферами many-to-many
   (`item_industries`) автоматически по `keywords` при парсинге/пересчёте или вручную; ручные привязки не
   перезаписываются автоклассификацией. Контакты также связываются со сферами (`contact_industries`):
@@ -123,7 +131,7 @@ WebSocket, экспорт, рассылки, роли, мониторинг) + f
 ## 3. Сценарии использования
 
 1. **Администратор входит** в систему (`POST /api/v1/auth/login`) и получает JWT.
-2. **Запускает парсер** (`POST /api/v1/runs`, опционально с `source_keys`) — запуск получает статус `queued`, задача попадает в Redis/ARQ.
+2. **Запускает сбор** (`POST /api/v1/runs`; по умолчанию `kind=full` — обход источников и поиск компаний; доступны также `crawl` и `company_search`, опционально `source_keys`/`company_search`/`search_config`) — запуск получает статус `queued`, задача попадает в Redis/ARQ.
 3. **Наблюдает выполнение** через WebSocket `/ws/runs/{run_id}`: `snapshot`, затем `status`, `stage`, `progress`, `log`, `result`.
 4. **Смотрит результаты:** `GET /api/v1/items` или `/api/v1/runs/{id}/items` с фильтрами `run_id`, `source_id`, `q`, пагинацией.
 5. **Отменяет запуск** через `POST /api/v1/runs/{id}/cancel` или WebSocket-команду `{"action":"cancel"}`.
@@ -139,11 +147,11 @@ WebSocket, экспорт, рассылки, роли, мониторинг) + f
 
 ### 4.1. Запуск и жизненный цикл
 
-- Создание запуска: запись в `crawl_runs` (`queued`), параметры в `params` (`source_keys`, если передан), постановка ARQ-задачи `run_parser_job(run_id)` с `_job_id=f"run-{id}"`.
+- Создание запуска: запись в `crawl_runs` (`queued`), параметры в `params` (`source_keys`, если передан), постановка ARQ-задачи по типу: `crawl` → `run_parser_job(run_id)`, `company_search` → `run_company_search_job(run_id)`, `full` → `run_full_job(run_id)`, с `_job_id=f"run-{id}"`. Для `full` в `params` сохраняются и параметры обхода (`search_config`, `search_settings_version`/`search_source`, `source_keys`), и параметры поиска компаний (`providers`, `okved_codes`, `keywords`, `regions`, `active_only`).
 - Состояния: `queued → running → completed / failed / cancelled`.
 - Если очередь недоступна, API возвращает `503`, запуск помечается `failed`.
 - Перед стартом и между батчами проверяется отмена: флаг `cancel_requested` в БД и Redis-ключ `run:{id}:cancel` (TTL 86400). Если отмена запрошена до старта — запуск сразу `cancelled`. Отмена принимается только для задач в статусах `queued`/`running`; для завершённых задач `cancel_requested` не меняется, Redis-ключ не выставляется (`POST /runs/{id}/cancel` возвращает задачу как есть, WS-команда отвечает `status: "rejected"`).
-- Ошибка источника/страницы не валит весь запуск: она логируется и увеличивает `errors_count`; при фатальной ошибке запуск получает `failed` с `error_message`.
+- Ошибка источника/страницы не валит весь запуск: она логируется и увеличивает `errors_count`; при фатальной ошибке запуск получает `failed` с `error_message`. В `full` этапы выполняются последовательно без промежуточного завершения задачи (`finalize=false`): отмена после обхода останавливает задачу, ошибка провайдера/всех провайдеров поиска компаний логируется предупреждением, а задача завершается `completed` с накопленными `errors_count` (ошибка этапа обхода переводит задачу в `failed`).
 
 ### 4.2. Обход сайтов
 
@@ -372,21 +380,22 @@ Application: AuthService, RunService, PipelineService, EventBus, ExportService
 
 - **`app/api`** — тонкие роутеры, зависимости (`get_current_user`, сессия БД, Redis, ARQ pool).
 - **`app/ws`** — WebSocket-роутер, snapshot, подписка на Redis Pub/Sub, обработка команд, forward событий.
-- **`app/services`** — бизнес-логика и оркестрация. `CompanySearchService` оркестрирует провайдеров компаний через реестр `company_providers.py` (`CheckoProvider`, `CatalogProvider` для ProductCenter/Производитель.рф, `GoogleProvider`); общие функции разбора карточек сайтов и HTTP-клиент — в `site_parsing.py`; `IndustryService` отвечает за дерево сфер, ручную привязку и батч-пересчёт товаров и контактов; `ExportService` — CSV/XLSX с экранированием формул; `ContactRepository` — контакты (список/фильтры/экспорт, дедупликация `add_unique`, связи со сферами `sync_auto_links`), контакты собираются в `PipelineService` (по товарам) и `CompanySearchService`/`CompanyService` (по компаниям); `MailingService` — рассылки (получатели из `contact_ids`/`emails`, загрузка/привязка/удаление вложений и очистка сирот, загрузка изображений и публичная отдача, снимки товаров/компаний, сборка HTML-письма через `email_template.py`, отправка каждому получателю через `bitrix24.send_email` с `FILES`, статусы и логи); `bitrix24.py` — клиент Битрикс24 (webhook, `crm.activity.add`); `MonitoringService` — сводка состояния системы и парсера для `/monitoring/overview`.
+- **`app/services`** — бизнес-логика и оркестрация. `FullRunService` объединяет полный сбор (`PipelineService` с `finalize=False`, затем `CompanySearchService` с `finalize=False`, общее завершение задачи и события `stage`/`status`/`result`); `CompanySearchService` оркестрирует провайдеров компаний через реестр `company_providers.py` (`CheckoProvider`, `CatalogProvider` для ProductCenter/Производитель.рф, `GoogleProvider`); нехватка ключей Checko/Google (`CheckoConfigError`/`GoogleConfigError`) логируется как warning и провайдер пропускается; общие функции разбора карточек сайтов и HTTP-клиент — в `site_parsing.py`; `IndustryService` отвечает за дерево сфер, ручную привязку и батч-пересчёт товаров и контактов; `ExportService` — CSV/XLSX с экранированием формул; `ContactRepository` — контакты (список/фильтры/экспорт, дедупликация `add_unique`, связи со сферами `sync_auto_links`), контакты собираются в `PipelineService` (по товарам) и `CompanySearchService`/`CompanyService` (по компаниям); `MailingService` — рассылки (получатели из `contact_ids`/`emails`, загрузка/привязка/удаление вложений и очистка сирот, загрузка изображений и публичная отдача, снимки товаров/компаний, сборка HTML-письма через `email_template.py`, отправка каждому получателю через `bitrix24.send_email` с `FILES`, статусы и логи); `bitrix24.py` — клиент Битрикс24 (webhook, `crm.activity.add`); `MonitoringService` — сводка состояния системы и парсера для `/monitoring/overview`.
 - **`app/parser`** — независимый доменный слой парсинга.
 - **`app/repositories`** — доступ к данным.
 - **`app/db`** — engine/session (async SQLAlchemy + asyncpg), ORM-модели, enums.
-- **`app/tasks`** — ARQ worker (`run_parser_job`, `run_company_search_job`), health-check (`health_check_interval=30`).
+- **`app/tasks`** — ARQ worker (`run_parser_job`, `run_company_search_job`, `run_full_job`), health-check (`health_check_interval=30`).
 - **`app/core`** — настройки, JWT/пароли, логирование, очередь Redis, исключения.
 
 ### Поток задачи
 
-1. API создаёт `crawl_runs` и кладёт `run_parser_job` в Redis (ARQ).
-2. Worker (`arq app.tasks.worker.WorkerSettings`) поднимает задачу, создаёт `PipelineService` с отдельным Redis-клиентом.
+1. API создаёт `crawl_runs` и кладёт в Redis (ARQ) задачу по типу: `run_parser_job`, `run_company_search_job` или `run_full_job`.
+2. Worker (`arq app.tasks.worker.WorkerSettings`) поднимает задачу, создаёт сервис с отдельным Redis-клиентом: `PipelineService`, `CompanySearchService` или `FullRunService`.
 3. Pipeline загружает запуск, переводит в `running`, читает включённые источники из таблицы `sources` (включая фильтр `source_keys`), загружает ключевые слова.
 4. Для каждого источника: BFS-очередь URL → батч fetch/extract → запись страниц/товаров/статистики → discovery новых ссылок → события в Redis.
-5. Завершение: `completed`/`cancelled`/`failed`, событие `result`.
-6. FastAPI через Pub/Sub получает события и отправляет их WebSocket-клиентам; `snapshot` собирается из PostgreSQL.
+5. Для `full` после обхода источников (событие `stage` с `source_key="company_search"`) запускается `CompanySearchService` на том же `run_id` с накопленными счётчиками; провайдеры идут по `params.providers`, ошибки/пропуски логируются и не прерывают остальных.
+6. Завершение: `completed`/`cancelled`/`failed`, событие `result` (в `full` — один раз после обоих этапов).
+7. FastAPI через Pub/Sub получает события и отправляет их WebSocket-клиентам; `snapshot` собирается из PostgreSQL.
 
 ### Инфраструктурные решения
 
@@ -409,9 +418,11 @@ Application: AuthService, RunService, PipelineService, EventBus, ExportService
 Стартовые данные загружаются из `config/sources.yaml` только если таблица пуста (первый запуск). Дальше источник хранится в БД и управляется через API `GET/POST/PUT/DELETE /sources` (CRUD в UI); `pipeline_service` и `sync_configs` больше не перезаписывают правки из YAML.
 
 ### `crawl_runs`
-`id`, `kind` (`crawl` | `company_search`), `status`, `trigger` (`manual`), `cancel_requested`, `pages_processed`, `items_found`, `errors_count`, `error_message`, `params` JSONB, `created_at`, `started_at`, `finished_at`.
+`id`, `kind` (`crawl` | `company_search` | `full`), `status`, `trigger` (`manual`), `cancel_requested`, `pages_processed`, `items_found`, `errors_count`, `error_message`, `params` JSONB, `created_at`, `started_at`, `finished_at`.
 
 Для `company_search`: `params` содержит `providers`, `okved_codes`, `keywords`, `regions` (список кодов регионов; пусто — вся Россия), `active_only`; `pages_processed` — количество запросов к Checko/шагов по каталогам, `items_found` — количество компаний, привязанных к задаче.
+
+Для `full`: `params` объединяет параметры обхода (`source_keys?`, `search_config`, `search_settings_version?`, `search_source`) и поиска компаний (`providers`, `okved_codes`, `keywords`, `regions`, `active_only`); `pages_processed` — страницы обхода + шаги провайдеров, `items_found` — найденные товары + привязанные компании, `errors_count` — ошибки источников и провайдеров.
 
 ### `industries`
 `id`, `parent_id` FK на `industries.id` RESTRICT nullable, `name`, `description`, `keywords` JSONB (список строк, по умолчанию `[]`), `created_at`, `updated_at`. Индекс по `parent_id`. `sort_order` отсутствует. Хранит дерево сфер/подкатегорий; подробности — в разделе 4.11.
@@ -484,7 +495,7 @@ Application: AuthService, RunService, PipelineService, EventBus, ExportService
 | POST | `/auth/refresh` | Читает refresh-cookie, проверяет refresh-JWT и активность пользователя → новый `access_token` + перевыставленная refresh-cookie; 401 если cookie нет/невалидна |
 | POST | `/auth/logout` | Удаляет refresh-cookie; 204 |
 | GET | `/auth/me` | `{id, username, role}` (`role`: `admin` / `superadmin`) |
-| POST | `/runs` | Создать задачу; для обхода — `{"source_keys": [...], "search_config": {...}}`, для поиска компаний — `{"kind": "company_search", "company_search": {"providers": ["checko", "productcenter", "proizvoditel_rf", "google"], "okved_codes": [...], "keywords": [...], "regions": ["77"], "active_only": true}}`; 201 `RunResponse`; 503 если очередь недоступна |
+| POST | `/runs` | Создать задачу; для обхода — `{"kind": "crawl", "source_keys": [...], "search_config": {...}}` (или без `kind`), для поиска компаний — `{"kind": "company_search", "company_search": {"providers": ["checko", "productcenter", "proizvoditel_rf", "google"], "okved_codes": [...], "keywords": [...], "regions": ["77"], "active_only": true}}`, для полного сбора — `{"kind": "full", "source_keys"?: [...], "search_config"?: {...}, "company_search"?: {...}}` (без `company_search` подставляются значения по умолчанию: все 4 провайдера, ОКВЭД `24.42`/`23.99`, ключевые слова «алюминий», «теплоизоляция», «утеплитель», «минеральная вата», все регионы, только действующие); 201 `RunResponse`; 503 если очередь недоступна |
 | GET | `/runs?limit&offset` | `{items: RunResponse[], total, limit, offset}` |
 | GET | `/runs/{id}` | `RunResponse` или 404 |
 | POST | `/runs/{id}/cancel` | Выставляет `cancel_requested` и Redis-ключ отмены только для `queued`/`running`; для завершённых задач возвращает запуск без изменений; возвращает запуск |
@@ -541,7 +552,7 @@ Application: AuthService, RunService, PipelineService, EventBus, ExportService
 `IndustryResponse`: `id, parent_id, name, description, keywords, items_count, children` (рекурсивно), `created_at, updated_at`.
 `IndustryCreateRequest` / `IndustryUpdateRequest`: `name` (1–255), `parent_id` (int | null), `description` (string | null; пустая строка нормализуется в null), `keywords` (список строк; trim, пустые отбрасываются, дубликаты без учёта регистра удаляются).
 `ItemIndustriesUpdateRequest`: `industry_ids` (список int; дубликаты игнорируются; `[]` очищает ручной набор сфер).
-`CompanySearchParams`: `providers` (`checko` / `productcenter` / `proizvoditel_rf` / `google`, минимум 1), `okved_codes` (обязательны при выбранном Checko), `keywords` (обязательны при выбранных ProductCenter/Производитель.рф/Google; передаются как есть, без автоматического маппинга по ОКВЭД), `regions` (список двухзначных кодов регионов; пусто — вся Россия; Checko делает отдельный запрос на каждый код ОКВЭД × регион), `active_only`.
+`CompanySearchParams`: `providers` (`checko` / `productcenter` / `proizvoditel_rf` / `google`, минимум 1), `okved_codes` (обязательны при выбранном Checko), `keywords` (обязательны при выбранных ProductCenter/Производитель.рф/Google; передаются как есть, без автоматического маппинга по ОКВЭД), `regions` (список двухзначных кодов регионов; пусто — вся Россия; Checko делает отдельный запрос на каждый код ОКВЭД × регион), `active_only`. `RunCreateRequest`: `kind` (`crawl` | `company_search` | `full`, по умолчанию `crawl`), `source_keys?`, `search_config?`, `company_search?` (обязателен для `company_search`; для `full` необязателен — иначе дефолты из `DEFAULT_FULL_COMPANY_SEARCH`).
 `MailingResponse`: `id, title, subject, body, status, created_by, created_at, updated_at, started_at, finished_at, recipients_count, sent_count, error_count, error_message, items_count, companies_count, attachments_count`; `MailingDetailResponse` добавляет `recipients`, `items`, `companies`, `attachments`, `logs`. `MailingCreateRequest`: `title` (1–255), `subject` (1–500), `body`, `recipient_ids`, `contact_ids`, `emails`, `attachment_ids`, `item_ids`, `company_ids`, `action` (`send`/`draft`); дубликаты ID удаляются. `MailingImageUploadRequest`: `filename` (1–255), `content_type?`, `data_base64`; `MailingImageResponse`: `id`, `url`; `MailingPreviewResponse`: `html`.
 `MonitoringOverviewResponse`: `generated_at`, `system {status, checks[{key,name,status,detail}], queue_size}`, `active_tasks`, `stats_24h`, `stats_7d`, `recent_errors`, `volumes`, `sources` (см. 4.14).
 
@@ -755,7 +766,7 @@ uv run playwright install chromium   # один раз, при необходи�
 - рассылки: создание/список/карточка/обновление/удаление, фильтры и сортировки, снимки товаров и компаний через API, получатели из `contact_ids` и `emails` (дедупликация по e-mail, `contact:<id>`/`hardcoded`/`manual`), валидация (нет получателя, некорректный e-mail, неизвестный контакт, контакт без e-mail, неизвестные ID товаров/компаний/вложений → `422`), редактирование и удаление только черновиков, отправка через мок `send_email` каждому получателю, частичная ошибка → `completed` с `error_count > 0`, полная ошибка → `502`/`failed` (черновик при `PUT` остаётся `draft`); вложения: загрузка base64/data-URL (basename, размер, без содержимого в ответе), некорректный base64 → `422`, привязка `attachment_ids` к рассылке и черновику, запрет чужого вложения → `422`, удаление непривязанного вложения (204/404/409), передача base64-вложений в мок `send_email` (`attachments`) и `attachments_count` в списке; изображения: загрузка PNG/JPEG/GIF/WEBP по сигнатуре (до 5 МБ), 401 без токена, 201 `{id, url}`, публичная отдача `GET /mailings/images/{token}` без авторизации с `Content-Type`/`Cache-Control`/`X-Content-Type-Options`, 404 для неизвестного токена, 422 для не-изображения; превью письма `GET /mailings/{id}/preview` (401 без токена, 200 `{html}` с темой/текстом/вложениями и без `<script>`/хвостового `<!--`, 404 для неизвестной рассылки);
 - источники: `POST /sources` (201; `key` можно не передавать — автогенерация из домена `base_url` с суффиксом `-2` при совпадении, fallback по транслиту `name`; явный дубликат `key` → 409, невалидный payload → 422), `GET /sources`, `GET /sources/{id}`, `PUT /sources/{id}` (без `key` сохраняет текущий ключ), `DELETE /sources/{id}` (204); удаление источника с существующими `pages`/`items` → 409 (защита истории);
 - настройки поиска: seed v1 при `GET /search-settings`, `PUT` создаёт новую активную версию, `GET /history` содержит все версии, `POST /{version}/restore` создаёт новую версию, `POST /preview` возвращает совпадение/скоринг, пустые правила → 422; все эндпоинты защищены JWT;
-- запуски: `POST /runs` (201, задача помещается в фейковый ARQ pool, в `params` сохраняются `search_config` и версия словаря), `GET /runs`, `GET /runs/{id}`, `POST /runs/{id}/cancel` (в т.ч. отмена завершённой задачи не выставляет Redis-ключ);
+- запуски: `POST /runs` (201, задача помещается в фейковый ARQ pool, в `params` сохраняются `search_config` и версия словаря), `GET /runs`, `GET /runs/{id}`, `POST /runs/{id}/cancel` (в т.ч. отмена завершённой задачи не выставляет Redis-ключ); `POST /runs` с `kind=full` (201, очередь `run_full_job`, дефолтные параметры поиска компаний, переопределение `source_keys`/`company_search`, 422 при невалидном `company_search`);
 - компании: `POST /runs` с `kind=company_search` (очередь `run_company_search_job`, в т.ч. провайдер `google`; валидация `keywords` для Google), `CompanySearchService` с фейковым Checko (upsert и дедупликация по ИНН, `run_companies`, статистика, логи, ошибки → `failed`), клиент Checko (парсинг, параметры запроса, дневной лимит в Redis, отсутствие ключа), `GET /companies`, `POST /companies/{id}/enrich`, `POST /companies/{id}/source`; дедупликация по названию для кириллицы (`find_by_name`);
 - каталоги ProductCenter и Производитель.рф (`tests/test_catalog_search.py`): нормализация ключевых слов из задачи, sitemap-поиск по транслитерированным slug, парсинг карточек (ИНН/ОГРН/сайт/контакты/город), объединение и дедупликация с Checko по ИНН/домену в одной задаче; валидация обязательности `okved_codes` для Checko и `keywords` для каталогов; реестр провайдеров `company_providers.py`;
 - сферы: тесты API дерева (`GET/POST/PUT/DELETE /industries`), вложенность нескольких уровней, сортировка по названию, запрет дублей имён у родителя, запрет циклов и самородительства, запрет удаления узла с детьми, `keywords` и `items_count` (с учётом подкатегорий), ручная привязка товаров (`PUT /items/{id}/industries`), фильтр товаров/запуска/экспорта по `industry_id` с потомками, каскадное удаление связей, пересчёт существующих товаров при изменении `keywords`/`parent_id` с сохранением ручных привязок;
@@ -772,11 +783,12 @@ uv run playwright install chromium   # один раз, при необходи�
 - извлечение карточки (JSON-LD/HTML), контакты, характеристики, запись `pages`, `items`, `run_logs`, статистики запуска;
 - поиск использует снимок `crawl_runs.params["search_config"]` (индивидуальный словарь), а не активный глобальный;
 - дедупликация: две страницы с одинаковым товаром дают один `item`;
-- выключенные источники в обход не попадают; запуск завершается `completed`.
+- выключенные источники в обход не попадают; запуск завершается `completed`;
+- полный сбор (`test_full_run_crawls_sources_and_searches_companies`): `FullRunService` в одном `run_id` выполняет обход локального стенда и поиск компаний (фейковый Checko + каталоги), ошибка провайдера ProductCenter логируется и не прерывает остальных, Google без ключей пропускается с предупреждением, товары/компании/контакты сохраняются с общим `run_id`, итоговый статус `completed` и накопленные счётчики (страницы/найденное/ошибки).
 
 ### Запуск проверок
 
-- `uv run pytest -q` — требует PostgreSQL из `.env` для интеграционных тестов (всего 93 теста); unit-тесты можно запустить отдельно `uv run pytest -q -m "not integration"`;
+- `uv run pytest -q` — требует PostgreSQL из `.env` для интеграционных тестов (всего 95 тестов); unit-тесты можно запустить отдельно `uv run pytest -q -m "not integration"`;
 - `uv run ruff check .`;
 - `uv run mypy app` (strict-ish настройки, `ignore_missing_imports=true`).
 
@@ -832,13 +844,14 @@ E2E-тесты в браузере и CI пока вне текущего эта
 - Локально запущены PostgreSQL 18 (:5433), Redis (:6379), uvicorn API (:8000) и ARQ worker; health/ready — ok.
 - Применены миграции `0001`–`0014` (`0005_industries`, `0006_industry_manual_flags`, `0007_mailings`, `0008_mailing_companies`, `0009_drop_mailing_content_type`, `0010_add_user_role`, `0011_contacts`, `0012_mailing_attachments`, `0013_contact_industries`, `0014_mailing_images`); источники управляются через UI (CRUD), добавлены алюминиевые источники (Метапром, КУМЗ, РУСАЛ, Металлсервис, РЕАЛИТ, Алюмет). В локальную БД загружено дерево сфер из 12 отраслей и 48 подкатегорий (без ключевых слов).
 - Реализованы сферы (отрасли): дерево, `keywords`, автоклассификация товаров и контактов при парсинге и пересчёт существующих записей, ручная привязка товаров в карточке товара, фильтр товаров/экспорта по сфере с подкатегориями, колонка «Сферы» в экспорте; контакты фильтруются по сфере (`GET /contacts?industry_id=`). В локальной БД сфера «алюминий» после пересчёта содержит 50 товаров.
-- Поиск компаний (`kind=company_search`) поддерживает четырёх провайдеров: Checko API (по ОКВЭД и регионам, лимит 100 запросов/сутки), ProductCenter и Производитель.рф (sitemap + карточки по ключевым словам), Google Custom Search JSON API (по ключевым словам, лимит 100 запросов/сутки; для работы нужны `GOOGLE_API_KEY` и `GOOGLE_CSE_CX`). Ошибка одного провайдера логируется и не останавливает остальных.
+- Поиск компаний (`kind=company_search`) поддерживает четырёх провайдеров: Checko API (по ОКВЭД и регионам, лимит 100 запросов/сутки), ProductCenter и Производитель.рф (sitemap + карточки по ключевым словам), Google Custom Search JSON API (по ключевым словам, лимит 100 запросов/сутки; для работы нужны `GOOGLE_API_KEY` и `GOOGLE_CSE_CX`). Ошибка одного провайдера логируется и не останавливает остальных; при отсутствии ключей Checko/Google провайдер пропускается с warning.
+- Полный сбор (`kind=full`) объединяет обход всех включённых источников и поиск компаний по всем провайдерам в одной задаче (`run_full_job` → `FullRunService`); в UI запускается основной кнопкой «Запустить сбор», параметры поиска компаний по умолчанию — как в модалке «Найти компании» (ОКВЭД `24.42`/`23.99`, ключевые слова «алюминий», «теплоизоляция», «утеплитель», «минеральная вата», все регионы, только действующие).
 - Контакты и сайт компании догружаются из Checko по кнопке (`/company`, 1 запрос), из сайта компании создаётся источник парсера.
-- Реализованы контакты: таблица `contacts`, сбор из найденных товаров (`product`) и компаний (`company_site`/`checko`/`catalog`), связи со сферами (`contact_industries`), фильтры (включая сферу и `email_only`) и экспорт CSV/XLSX; в карточке задачи показываются контакты задачи («Компаний: N · Контактов: M», источник, сферы, контекст/URL) с поиском, фильтром источника и сферы, «Только e-mail» и экспортом.
+- Реализованы контакты: таблица `contacts`, сбор из найденных товаров (`product`) и компаний (`company_site`/`checko`/`catalog`), связи со сферами (`contact_industries`), фильтры (включая сферу и `email_only`) и экспорт CSV/XLSX; в карточке задачи показываются контакты задачи («Контактов: N», источник, сферы, контекст/URL) с поиском, фильтром источника и сферы, «Только e-mail» и экспортом.
 - Реализованы рассылки: черновики и реальная отправка через Битрикс24 (`crm.activity.add`, webhook со scope `crm` в `BITRIX24_WEBHOOK_URL`); получатели — найденные контакты (`contact_ids`) и/или адреса `emails` (в UI по умолчанию отмечен `klavrenuk@yandex.ru`), отправитель в `MESSAGE_FROM` — `info@tdsm.ru` (фактически письма уходят с ящика портала — на рабочем портале `marketolog@tdsm.ru`); форма рассылки без блоков товаров/компаний (API-снимки сохранены; старые черновики не теряют `item_ids`/`company_ids` при сохранении), с HTML-редактором текста (TipTap: форматирование, списки, ссылки с проверкой схемы, изображения по URL/загрузкой PNG/JPG/GIF/WEBP до 5 МБ) и вложениями (drag&drop, файлы/презентации до 10 МБ, до 10 файлов; в Битрикс уходят через `FILES`), HTML-шаблон письма в корпоративных цветах (`#142632`/`#007B95`/`#F2F5F6`), фильтры/сортировки, страница карточки без блоков товаров/компаний; удаление и редактирование только черновиков; частичная ошибка → `completed` с `error_count > 0`, полная → `failed`/`502`. Живые тесты: письма с вложениями и корпоративным шаблоном отправлены, `DESCRIPTION_TYPE=3`, `IS_MESSAGE_SENT: true`; загрузка/публичная отдача изображения проверена (`200 image/png`). Для локальных картинок в письме нужен публичный `PUBLIC_BASE_URL` — ссылки `localhost` у получателя не открываются.
 - Добавлены роли `admin` и `superadmin` (`superadmin/0757` создаётся при старте), refresh-JWT в HttpOnly-cookie по галочке «Сохранить вход», `/auth/refresh` и `/auth/logout`.
 - В карточке задачи суперадмин видит вкладку «Логи» (история + live WebSocket); обычный `admin` логов на UI не видит. Добавлена страница «Мониторинг» (`/monitoring`, внизу меню, только `superadmin`, без автообновления) и endpoint `/monitoring/overview`.
-- Автотесты backend: **93 теста** (unit + интеграционные: API на тестовой схеме PostgreSQL, Pipeline на локальном HTTP-стенде, компании/Checko/каталоги/Google, сферы, контакты, рассылки/Битрикс24/вложения/изображения/шаблон письма/превью/экспорт XLSX, сортировка товаров, экспорт, конкурентные операции); запуск проверок — по явной просьбе.
+- Автотесты backend: **95 тестов** (unit + интеграционные: API на тестовой схеме PostgreSQL, Pipeline на локальном HTTP-стенде, полный сбор `FullRunService` (обход + компании в одном `run_id`), компании/Checko/каталоги/Google, сферы, контакты, рассылки/Битрикс24/вложения/изображения/шаблон письма/превью/экспорт XLSX, сортировка товаров, экспорт, конкурентные операции); запуск проверок — по явной просьбе.
 
 ---
 

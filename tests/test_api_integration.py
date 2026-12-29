@@ -510,6 +510,75 @@ async def test_company_search_run_is_enqueued(api_env: ApiEnv) -> None:
     assert bad_region.status_code == 422
 
 
+async def test_full_run_is_enqueued(api_env: ApiEnv) -> None:
+    env = api_env
+    headers = await auth_headers(env)
+
+    created = await env.client.post(f"{API}/runs", headers=headers, json={"kind": "full"})
+    assert created.status_code == 201, created.text
+    run = created.json()
+    assert run["kind"] == "full"
+    params = run["params"]
+    assert params["search_source"] == "global"
+    assert params["search_settings_version"] == 1
+    assert params["search_config"]["priority_phrases"]
+    assert params["providers"] == [
+        "checko",
+        "productcenter",
+        "proizvoditel_rf",
+        "google",
+    ]
+    assert params["okved_codes"] == ["24.42", "23.99"]
+    assert params["keywords"] == [
+        "алюминий",
+        "теплоизоляция",
+        "утеплитель",
+        "минеральная вата",
+    ]
+    assert params["regions"] == []
+    assert params["active_only"] is True
+    assert len(env.arq_pool.jobs) == 1
+    function, args, kwargs = env.arq_pool.jobs[0]
+    assert function == "run_full_job"
+    assert args == (run["id"],)
+    assert kwargs["_job_id"] == f"run-{run['id']}"
+
+    custom = await env.client.post(
+        f"{API}/runs",
+        headers=headers,
+        json={
+            "kind": "full",
+            "source_keys": ["kumz"],
+            "company_search": {
+                "providers": ["productcenter"],
+                "okved_codes": [],
+                "keywords": ["алюминиевая лента"],
+                "regions": ["77"],
+            },
+        },
+    )
+    assert custom.status_code == 201, custom.text
+    custom_body = custom.json()
+    assert custom_body["kind"] == "full"
+    assert custom_body["params"]["source_keys"] == ["kumz"]
+    assert custom_body["params"]["providers"] == ["productcenter"]
+    assert custom_body["params"]["okved_codes"] == []
+    assert custom_body["params"]["keywords"] == ["алюминиевая лента"]
+    assert custom_body["params"]["regions"] == ["77"]
+    assert custom_body["params"]["active_only"] is True
+    assert len(env.arq_pool.jobs) == 2
+
+    invalid_full = await env.client.post(
+        f"{API}/runs",
+        headers=headers,
+        json={
+            "kind": "full",
+            "company_search": {"providers": ["checko"], "okved_codes": []},
+        },
+    )
+    assert invalid_full.status_code == 422
+
+
 async def test_companies_list_details_and_source_creation(api_env: ApiEnv) -> None:
     env = api_env
     headers = await auth_headers(env)

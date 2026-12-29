@@ -12,6 +12,25 @@ from app.repositories.sources import SourceRepository
 from app.services.event_bus import cancel_key
 from app.services.search_settings_service import SearchSettingsService
 
+DEFAULT_FULL_COMPANY_SEARCH: dict[str, Any] = {
+    "providers": ["checko", "productcenter", "proizvoditel_rf", "google"],
+    "okved_codes": ["24.42", "23.99"],
+    "keywords": ["алюминий", "теплоизоляция", "утеплитель", "минеральная вата"],
+    "regions": [],
+    "active_only": True,
+}
+
+
+def _full_company_search_params(company_search: dict[str, Any] | None) -> dict[str, Any]:
+    source = company_search or DEFAULT_FULL_COMPANY_SEARCH
+    return {
+        "providers": list(source.get("providers") or DEFAULT_FULL_COMPANY_SEARCH["providers"]),
+        "okved_codes": list(source.get("okved_codes") or []),
+        "keywords": list(source.get("keywords") or []),
+        "regions": list(source.get("regions") or []),
+        "active_only": bool(source.get("active_only", True)),
+    }
+
 
 class EnqueueError(RuntimeError):
     pass
@@ -62,7 +81,8 @@ class RunService:
             params["active_only"] = bool(search_params.get("active_only", True))
             job_function = "run_company_search_job"
         else:
-            kind = "crawl"
+            if kind != "full":
+                kind = "crawl"
             if source_keys:
                 params["source_keys"] = source_keys
             search_service = SearchSettingsService(self.session, self.settings)
@@ -74,7 +94,11 @@ class RunService:
                 params["search_config"] = active_setting.config
                 params["search_settings_version"] = active_setting.version
                 params["search_source"] = "global"
-            job_function = "run_parser_job"
+            if kind == "full":
+                params.update(_full_company_search_params(company_search))
+                job_function = "run_full_job"
+            else:
+                job_function = "run_parser_job"
         run = await self.runs.create(trigger=trigger, params=params, kind=kind)
         try:
             await self.arq_pool.enqueue_job(

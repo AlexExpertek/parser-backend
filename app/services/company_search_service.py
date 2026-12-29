@@ -14,6 +14,7 @@ from app.repositories.logs import LogRepository
 from app.repositories.runs import RunRepository
 from app.services.checko import (
     CheckoClient,
+    CheckoConfigError,
     merge_origin,
 )
 from app.services.company_providers import (
@@ -23,7 +24,7 @@ from app.services.company_providers import (
 )
 from app.services.contact_industries import classify_contacts
 from app.services.event_bus import EventBus, cancel_key
-from app.services.google_search import GoogleSearchClient
+from app.services.google_search import GoogleConfigError, GoogleSearchClient
 
 logger = logging.getLogger(__name__)
 
@@ -46,6 +47,8 @@ class CompanySearchService:
         google_factory: Callable[[Settings, Redis | None], GoogleSearchClient] = (
             GoogleSearchClient
         ),
+        *,
+        finalize: bool = True,
     ) -> None:
         self.run_id = run_id
         self.session_factory = session_factory
@@ -53,38 +56,51 @@ class CompanySearchService:
         self.settings = settings
         self.checko_factory = checko_factory
         self.google_factory = google_factory
+        self.finalize = finalize
+        self.error_message: str | None = None
         self.events = EventBus(redis)
 
         self._pages = 0
         self._companies = 0
         self._errors = 0
 
-    async def run(self) -> None:
+    async def run(self) -> RunStatus:
         checko = self.checko_factory(self.settings, self.redis)
         google = self.google_factory(self.settings, self.redis)
         try:
-            await self._execute(checko, google)
+            return await self._execute(checko, google)
         except Exception as exc:
             logger.exception("Company search run %s failed", self.run_id)
+            self.error_message = str(exc)
             await self._safe_log(LogLevel.ERROR, f"Ошибка поиска компаний: {exc}")
-            await self._finish(RunStatus.FAILED, error_message=str(exc))
+            if self.finalize:
+                await self._finish(RunStatus.FAILED, error_message=str(exc))
+            return RunStatus.FAILED
         finally:
             await checko.close()
             await google.close()
 
-    async def _execute(self, checko: CheckoClient, google: GoogleSearchClient) -> None:
+    async def _execute(
+        self, checko: CheckoClient, google: GoogleSearchClient
+    ) -> RunStatus:
         async with self.session_factory() as session:
             runs = RunRepository(session)
             run = await runs.get(self.run_id)
             if run is None:
                 logger.warning("Run %s not found", self.run_id)
-                return
+                self.error_message = "Задача не найдена"
+                return RunStatus.FAILED
             if run.cancel_requested:
-                await runs.finish(self.run_id, RunStatus.CANCELLED)
-                await self.events.publish(
-                    self.run_id, "status", {"status": RunStatus.CANCELLED.value}
-                )
-                return
+                if self.finalize:
+                    await runs.finish(self.run_id, RunStatus.CANCELLED)
+                    await self.events.publish(
+                        self.run_id, "status", {"status": RunStatus.CANCELLED.value}
+                    )
+                return RunStatus.CANCELLED
+
+            self._pages = run.pages_processed
+            self._companies = run.items_found
+            self._errors = run.errors_count
 
             await runs.mark_running(self.run_id)
             await self.events.publish(
@@ -156,6 +172,8 @@ class CompanySearchService:
                 continue
             try:
                 status = await handler.search(self, search_params, checko, google)
+            except (CheckoConfigError, GoogleConfigError) as exc:
+                await self.log(LogLevel.WARNING, f"Провайдер {provider} пропущен: {exc}")
             except Exception as exc:
                 last_error = str(exc)
                 self._errors += 1
@@ -173,12 +191,15 @@ class CompanySearchService:
 
         if await self.is_cancelled():
             await self.log(LogLevel.INFO, "Поиск компаний отменён")
-            await self._finish(RunStatus.CANCELLED)
-        elif successful_providers == 0 and last_error:
+            if self.finalize:
+                await self._finish(RunStatus.CANCELLED)
+            return RunStatus.CANCELLED
+        if successful_providers == 0 and last_error:
             raise RuntimeError(last_error)
-        else:
-            await self.log(LogLevel.INFO, "Поиск компаний завершён")
+        await self.log(LogLevel.INFO, "Поиск компаний завершён")
+        if self.finalize:
             await self._finish(RunStatus.COMPLETED)
+        return RunStatus.COMPLETED
 
     async def save_companies(
         self,

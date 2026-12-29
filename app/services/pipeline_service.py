@@ -73,11 +73,15 @@ class PipelineService:
         session_factory: async_sessionmaker[AsyncSession],
         redis: Redis,
         settings: Settings,
+        *,
+        finalize: bool = True,
     ) -> None:
         self.run_id = run_id
         self.session_factory = session_factory
         self.redis = redis
         self.settings = settings
+        self.finalize = finalize
+        self.error_message: str | None = None
         self.events = EventBus(redis)
 
         self._http: HttpFetcher | None = None
@@ -92,14 +96,17 @@ class PipelineService:
         self._errors = 0
 
     # ------------------------------------------------------------------ public
-    async def run(self) -> None:
+    async def run(self) -> RunStatus:
         self._setup_clients()
         try:
-            await self._execute()
+            return await self._execute()
         except Exception as exc:
             logger.exception("Run %s failed", self.run_id)
+            self.error_message = str(exc)
             await self._safe_log(LogLevel.ERROR, f"Run failed: {exc}")
-            await self._finish(RunStatus.FAILED, error_message=str(exc))
+            if self.finalize:
+                await self._finish(RunStatus.FAILED, error_message=str(exc))
+            return RunStatus.FAILED
         finally:
             await self._cleanup()
 
@@ -129,24 +136,26 @@ class PipelineService:
                 logger.exception("Failed to close client")
 
     # ------------------------------------------------------------------ execution
-    async def _execute(self) -> None:
+    async def _execute(self) -> RunStatus:
         async with self.session_factory() as session:
             runs = RunRepository(session)
             run = await runs.get(self.run_id)
             if run is None:
                 logger.warning("Run %s not found", self.run_id)
-                return
+                self.error_message = "Задача не найдена"
+                return RunStatus.FAILED
             self._pages = run.pages_processed
             self._items = run.items_found
             self._errors = run.errors_count
             if run.cancel_requested:
-                await runs.finish(self.run_id, RunStatus.CANCELLED)
-                await self.events.publish(
-                    self.run_id,
-                    "status",
-                    {"status": RunStatus.CANCELLED.value},
-                )
-                return
+                if self.finalize:
+                    await runs.finish(self.run_id, RunStatus.CANCELLED)
+                    await self.events.publish(
+                        self.run_id,
+                        "status",
+                        {"status": RunStatus.CANCELLED.value},
+                    )
+                return RunStatus.CANCELLED
 
             await runs.mark_running(self.run_id)
             await self.events.publish(
@@ -199,8 +208,9 @@ class PipelineService:
 
         if not selected_configs:
             await self._log(LogLevel.WARNING, "Нет включённых источников для обхода")
-            await self._finish(RunStatus.COMPLETED)
-            return
+            if self.finalize:
+                await self._finish(RunStatus.COMPLETED)
+            return RunStatus.COMPLETED
 
         try:
             keyword_config = KeywordConfig.model_validate(search_config_payload)
@@ -240,10 +250,13 @@ class PipelineService:
 
         if cancelled or await self._is_cancelled():
             await self._log(LogLevel.INFO, "Запуск отменён")
-            await self._finish(RunStatus.CANCELLED)
-        else:
-            await self._log(LogLevel.INFO, "Обход завершён")
+            if self.finalize:
+                await self._finish(RunStatus.CANCELLED)
+            return RunStatus.CANCELLED
+        await self._log(LogLevel.INFO, "Обход завершён")
+        if self.finalize:
             await self._finish(RunStatus.COMPLETED)
+        return RunStatus.COMPLETED
 
     async def _process_source(
         self,

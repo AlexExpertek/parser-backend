@@ -60,7 +60,7 @@ class CompanySearchParams(BaseModel):
 class RunCreateRequest(BaseModel):
     source_keys: list[str] | None = None
     search_config: KeywordConfig | None = None
-    kind: Literal["crawl", "company_search"] = "crawl"
+    kind: Literal["crawl", "company_search", "full"] = "crawl"
     company_search: CompanySearchParams | None = None
 
     @model_validator(mode="after")

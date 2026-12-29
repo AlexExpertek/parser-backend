@@ -12,6 +12,7 @@ from sqlalchemy import select
 
 from app.db.enums import RunStatus
 from app.db.models import (
+    Company,
     Contact,
     ContactIndustry,
     CrawlRun,
@@ -23,6 +24,8 @@ from app.db.models import (
 )
 from app.parser.config import KeywordConfig, WeightedTerm
 from app.repositories.search_settings import SearchSettingsRepository
+from app.services import company_providers as company_providers_module
+from app.services.full_run_service import FullRunService
 from app.services.pipeline_service import PipelineService
 
 pytestmark = pytest.mark.integration
@@ -277,3 +280,176 @@ async def test_pipeline_crawls_db_source_with_search_snapshot(
     assert "/excluded/page" not in fixture_site.requests
     assert "/files/doc.pdf" not in fixture_site.requests
     assert fake_redis.published
+
+
+class _FakeCheckoClient:
+    def __init__(self, records: list[dict[str, Any]]) -> None:
+        self.records = records
+        self.calls: list[tuple[str, str | None, bool]] = []
+        self.closed = False
+
+    async def search_by_okved(
+        self,
+        okved_code: str,
+        *,
+        region: str | None = None,
+        active_only: bool = True,
+        page: int = 1,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        self.calls.append((okved_code, region, active_only))
+        return list(self.records)
+
+    async def close(self) -> None:
+        self.closed = True
+
+
+async def test_full_run_crawls_sources_and_searches_companies(
+    test_db: Any,
+    fake_redis: Any,
+    fixture_site: FixtureSite,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    base_url = fixture_site.base_url
+    snapshot = KeywordConfig(
+        priority_phrases=[WeightedTerm(term="тестовая лента", weight=10.0)]
+    )
+    fake_checko = _FakeCheckoClient(
+        [
+            {
+                "ОГРН": "1027700000001",
+                "ИНН": "7700000001",
+                "КПП": "770001001",
+                "НаимСокр": "ООО Огнеупор",
+                "НаимПолн": "Общество с ограниченной ответственностью Огнеупор",
+                "Статус": "Действующее",
+                "РегионКод": "77",
+                "ЮрАдрес": "Москва",
+                "ОКВЭД": "23.20",
+            }
+        ]
+    )
+    provider_calls: list[tuple[str, list[str]]] = []
+
+    async def failing_productcenter(client: Any, keywords: list[str]) -> list[dict[str, Any]]:
+        provider_calls.append(("productcenter", list(keywords)))
+        raise RuntimeError("ProductCenter недоступен")
+
+    async def fake_proizvoditel(client: Any, keywords: list[str]) -> list[dict[str, Any]]:
+        provider_calls.append(("proizvoditel_rf", list(keywords)))
+        return [
+            {
+                "inn": "7700000002",
+                "ogrn": "1027700000002",
+                "name": "ООО Второй завод",
+                "full_name": "ООО «Второй завод»",
+                "status": None,
+                "okved_main": None,
+                "okved_codes": [],
+                "region": None,
+                "region_code": None,
+                "city": "Боровичи",
+                "address": None,
+                "website": "https://second.example",
+                "website_domain": "second.example",
+                "emails": ["sales@second.example"],
+                "phones": ["+7 (495) 765-43-21"],
+                "origin": {
+                    "provider": "proizvoditel_rf",
+                    "external_id": "second-zavod",
+                    "url": "https://xn--b1aedfedwrdfl5a6k.xn--p1ai/producer/second-zavod",
+                },
+            }
+        ]
+
+    monkeypatch.setattr(
+        company_providers_module, "search_productcenter", failing_productcenter
+    )
+    monkeypatch.setattr(
+        company_providers_module, "search_proizvoditel_rf", fake_proizvoditel
+    )
+
+    async with test_db.session_factory() as session:
+        source = Source(
+            key="fixture",
+            name="Локальный стенд",
+            base_url=base_url,
+            start_urls=[f"{base_url}/catalog/"],
+            mode="http",
+            max_pages=10,
+            max_depth=2,
+            delay_seconds=0.0,
+            obey_robots=True,
+            include_patterns=[f"^{base_url}/"],
+            exclude_patterns=["/excluded/"],
+            product_link_patterns=["/product/"],
+            selectors={},
+            auth={},
+            enabled=True,
+        )
+        run = CrawlRun(
+            kind="full",
+            status="queued",
+            trigger="manual",
+            params={
+                "search_config": snapshot.model_dump(mode="json"),
+                "providers": ["checko", "productcenter", "proizvoditel_rf", "google"],
+                "okved_codes": ["23.20"],
+                "keywords": ["алюминий"],
+                "regions": [],
+                "active_only": True,
+            },
+        )
+        session.add_all([source, run])
+        await session.commit()
+        run_id = run.id
+
+    service = FullRunService(
+        run_id=run_id,
+        session_factory=test_db.session_factory,
+        redis=fake_redis,
+        settings=test_db.settings,
+        checko_factory=lambda settings, redis: fake_checko,
+    )
+    await service.run()
+
+    assert fake_checko.closed is True
+    assert fake_checko.calls == [("23.20", None, True)]
+    assert provider_calls == [
+        ("productcenter", ["алюминий"]),
+        ("proizvoditel_rf", ["алюминий"]),
+    ]
+
+    async with test_db.session_factory() as session:
+        run = await session.get(CrawlRun, run_id)
+        assert run is not None
+        assert run.kind == "full"
+        assert run.status == RunStatus.COMPLETED.value
+        assert run.error_message is None
+        assert run.pages_processed == 6
+        assert run.items_found == 3
+        assert run.errors_count == 1
+
+        items = list((await session.scalars(select(Item).where(Item.run_id == run_id))).all())
+        companies = list((await session.scalars(select(Company))).all())
+        contacts = list(
+            (await session.scalars(select(Contact).where(Contact.run_id == run_id))).all()
+        )
+        logs = list((await session.scalars(select(RunLog).where(RunLog.run_id == run_id))).all())
+
+    assert len(items) == 1
+    assert items[0].name == "Тестовая лента"
+    assert {company.inn for company in companies} == {"7700000001", "7700000002"}
+    source_types = [contact.source_type for contact in contacts]
+    assert source_types.count("product") == 2
+    assert source_types.count("catalog") == 2
+    assert {contact.email for contact in contacts if contact.email} >= {
+        "sales@example.ru",
+        "sales@second.example",
+    }
+    messages = [log.message for log in logs]
+    assert "Обход завершён" in messages
+    assert "Поиск компаний завершён" in messages
+    assert any("Провайдер google пропущен" in message for message in messages)
+    assert any("Ошибка провайдера productcenter" in message for message in messages)
+    assert all(log.level != "error" or "productcenter" in log.message for log in logs)

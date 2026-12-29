@@ -1,6 +1,6 @@
 from typing import Any
 
-from sqlalchemy import delete, exists, func, select, text, update
+from sqlalchemy import delete, exists, func, select, text, tuple_, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -134,6 +134,30 @@ class IndustryRepository:
             (int(row[0]), row[1], row[2], dict(row[3] or {}))
             for row in rows
         ]
+
+    async def list_item_contexts_for_contacts(
+        self, keys: list[tuple[int, str, str]]
+    ) -> dict[tuple[int, str, str], tuple[str | None, str | None, dict[str, Any]]]:
+        if not keys:
+            return {}
+        stmt = select(
+            Item.run_id,
+            Item.url,
+            Item.name,
+            Item.description,
+            Item.characteristics,
+        ).where(tuple_(Item.run_id, Item.url, Item.name).in_(keys))
+        rows = (await self.session.execute(stmt)).all()
+        result: dict[tuple[int, str, str], tuple[str | None, str | None, dict[str, Any]]] = {}
+        for run_id, url, name, description, characteristics in rows:
+            if run_id is None:
+                continue
+            result[(int(run_id), str(url), str(name))] = (
+                name,
+                description,
+                dict(characteristics or {}),
+            )
+        return result
 
     async def sync_auto_links(self, mapping: dict[int, list[int]]) -> None:
         if not mapping:

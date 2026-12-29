@@ -12,6 +12,7 @@ from app.services.checko import (
     CheckoClient,
     CheckoConfigError,
     CheckoQuotaError,
+    CheckoSearchPage,
     merge_origin,
     normalize_website,
     parse_checko_company_details,
@@ -324,3 +325,123 @@ async def test_company_repository_find_by_name_is_cyrillic_case_insensitive(
     assert lower is not None and lower.id == company_id
     assert upper is not None and upper.id == company_id
     assert trimmed is not None and trimmed.id == company_id
+
+
+class FakePagedChecko(FakeChecko):
+    def __init__(self) -> None:
+        super().__init__()
+        self.page_calls: list[tuple[str, str | None, int]] = []
+
+    async def search_by_okved_page(
+        self,
+        okved_code: str,
+        *,
+        region: str | None = None,
+        active_only: bool = True,
+        page: int = 1,
+        limit: int = 100,
+    ) -> CheckoSearchPage:
+        self.page_calls.append((okved_code, region, page))
+        if page == 1:
+            return CheckoSearchPage(
+                records=[_record("7700000101", "ООО Альфа")],
+                page=1,
+                total_pages=2,
+            )
+        if page == 2:
+            return CheckoSearchPage(
+                records=[_record("7700000102", "ООО Бета")],
+                page=2,
+                total_pages=2,
+            )
+        return CheckoSearchPage(records=[], page=page, total_pages=2)
+
+
+async def test_checko_provider_paginates_all_pages(
+    test_db: Any,
+    fake_redis: Any,
+) -> None:
+    fake_checko = FakePagedChecko()
+    async with test_db.session_factory() as session:
+        run_id = (
+            await RunRepository(session).create(
+                params={
+                    "providers": ["checko"],
+                    "okved_codes": ["23.20"],
+                    "keywords": [],
+                    "regions": [],
+                    "active_only": True,
+                },
+                kind="company_search",
+            )
+        ).id
+
+    service = CompanySearchService(
+        run_id=run_id,
+        session_factory=test_db.session_factory,
+        redis=fake_redis,
+        settings=test_db.settings,
+        checko_factory=lambda settings, redis: fake_checko,
+    )
+    await service.run()
+
+    assert fake_checko.page_calls == [
+        ("23.20", None, 1),
+        ("23.20", None, 2),
+    ]
+    async with test_db.session_factory() as session:
+        run = await session.get(CrawlRun, run_id)
+        assert run is not None
+        assert run.status == RunStatus.COMPLETED.value
+        assert run.pages_processed == 2
+        assert run.items_found == 2
+        companies = list((await session.scalars(select(Company))).all())
+        logs = list(
+            (await session.scalars(select(RunLog).where(RunLog.run_id == run_id))).all()
+        )
+    assert {company.inn for company in companies} == {"7700000101", "7700000102"}
+    assert any("стр. 2/2" in log.message for log in logs)
+
+
+async def test_checko_client_returns_page_metadata(
+    test_db: Any,
+    fake_redis: Any,
+) -> None:
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        page = int(request.url.params["page"])
+        inn = "7700000201" if page == 1 else "7700000202"
+        return httpx.Response(
+            200,
+            json={
+                "data": {
+                    "СтрВсего": 2,
+                    "СтрТекущ": page,
+                    "Записи": [_record(inn, f"ООО Страница {page}")],
+                },
+                "meta": {"status": "ok"},
+            },
+        )
+
+    settings = test_db.settings.model_copy(update={"checko_daily_limit": 5})
+    client = CheckoClient(settings, fake_redis)
+    await client._client.aclose()
+    client._client = httpx.AsyncClient(
+        transport=httpx.MockTransport(handler),
+        base_url="https://api.checko.ru/v2",
+    )
+    try:
+        first = await client.search_by_okved_page("23.20", page=1)
+        second = await client.search_by_okved_page("23.20", page=2)
+    finally:
+        await client.close()
+
+    assert first.page == 1
+    assert first.total_pages == 2
+    assert first.records[0]["ИНН"] == "7700000201"
+    assert second.page == 2
+    assert second.total_pages == 2
+    assert second.records[0]["ИНН"] == "7700000202"
+    assert [request.url.params["page"] for request in requests] == ["1", "2"]

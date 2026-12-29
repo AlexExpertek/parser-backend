@@ -1,6 +1,7 @@
 import csv
 import io
 import json
+import re
 from datetime import date
 from urllib.parse import quote
 
@@ -11,6 +12,7 @@ from app.repositories.items import ItemRepository
 from app.repositories.mailings import MailingsRepository
 
 _FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+_PHONE_EXPORT_RE = re.compile(r"^\+\d[\d\s().-]{8,}$")
 
 CONTACT_SOURCE_LABELS = {
     "product": "Товар",
@@ -57,8 +59,11 @@ MAILING_STATUS_LABELS = {
 
 
 def sanitize_export_cell(value: object) -> object:
-    if isinstance(value, str) and value.startswith(_FORMULA_PREFIXES):
-        return "'" + value
+    if isinstance(value, str):
+        if _PHONE_EXPORT_RE.match(value):
+            return value
+        if value.startswith(_FORMULA_PREFIXES):
+            return "'" + value
     return value
 
 

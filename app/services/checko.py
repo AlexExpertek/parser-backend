@@ -1,4 +1,5 @@
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 from urllib.parse import urlsplit
@@ -23,6 +24,13 @@ class CheckoQuotaError(CheckoError):
 
 class CheckoApiError(CheckoError):
     pass
+
+
+@dataclass(slots=True)
+class CheckoSearchPage:
+    records: list[dict[str, Any]]
+    page: int
+    total_pages: int
 
 
 def _clean(value: Any) -> str | None:
@@ -275,7 +283,7 @@ class CheckoClient:
             )
         return payload.get("data")
 
-    async def search_by_okved(
+    async def search_by_okved_page(
         self,
         okved_code: str,
         *,
@@ -283,7 +291,7 @@ class CheckoClient:
         active_only: bool = True,
         page: int = 1,
         limit: int = 100,
-    ) -> list[dict[str, Any]]:
+    ) -> CheckoSearchPage:
         params: dict[str, Any] = {
             "by": "okved",
             "obj": "org",
@@ -298,11 +306,42 @@ class CheckoClient:
             params["active"] = "true"
         data = await self._get("/search", params)
         if not isinstance(data, dict):
-            return []
-        records = data.get("Записи")
-        if not isinstance(records, list):
-            return []
-        return [record for record in records if isinstance(record, dict)]
+            return CheckoSearchPage(records=[], page=page, total_pages=0)
+        raw_records = data.get("Записи")
+        records = (
+            [record for record in raw_records if isinstance(record, dict)]
+            if isinstance(raw_records, list)
+            else []
+        )
+        try:
+            total_pages = int(data.get("СтрВсего") or 0)
+        except (TypeError, ValueError):
+            total_pages = 0
+        if total_pages <= 0:
+            total_pages = page if records else 0
+        return CheckoSearchPage(
+            records=records,
+            page=page,
+            total_pages=max(total_pages, page) if records else 0,
+        )
+
+    async def search_by_okved(
+        self,
+        okved_code: str,
+        *,
+        region: str | None = None,
+        active_only: bool = True,
+        page: int = 1,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        result = await self.search_by_okved_page(
+            okved_code,
+            region=region,
+            active_only=active_only,
+            page=page,
+            limit=limit,
+        )
+        return result.records
 
     async def get_company(
         self, *, inn: str | None = None, ogrn: str | None = None

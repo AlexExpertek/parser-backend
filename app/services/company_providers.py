@@ -98,28 +98,48 @@ class CheckoProvider:
                 if region_code:
                     label = f"{label}, регион {region_code}"
                 await ctx.log(LogLevel.INFO, f"Чекко: поиск по {label}")
-                raw_records = await checko.search_by_okved(
-                    okved,
-                    region=region_code,
-                    active_only=params.active_only,
-                )
-                parsed = [
-                    item
-                    for record in raw_records
-                    if (item := parse_checko_search_record(record)) is not None
-                ]
-                linked_new, updated = await ctx.save_companies(
-                    parsed, self.name, matched_okved=okved
-                )
-                ctx.register_pages(1)
-                ctx.register_companies(linked_new)
-                await ctx.add_stats(pages=1, items=linked_new)
-                await ctx.publish_progress(self.name)
-                await ctx.log(
-                    LogLevel.INFO,
-                    f"Чекко: {label} — найдено {len(raw_records)}, "
-                    f"новых компаний: {linked_new}, обновлено: {updated}",
-                )
+                page = 1
+                while True:
+                    total_pages = 1
+                    page_method = getattr(checko, "search_by_okved_page", None)
+                    if callable(page_method):
+                        page_result = await page_method(
+                            okved,
+                            region=region_code,
+                            active_only=params.active_only,
+                            page=page,
+                        )
+                        raw_records = page_result.records
+                        total_pages = max(1, page_result.total_pages)
+                    else:
+                        raw_records = await checko.search_by_okved(
+                            okved,
+                            region=region_code,
+                            active_only=params.active_only,
+                        )
+                    parsed = [
+                        item
+                        for record in raw_records
+                        if (item := parse_checko_search_record(record)) is not None
+                    ]
+                    linked_new, updated = await ctx.save_companies(
+                        parsed, self.name, matched_okved=okved
+                    )
+                    ctx.register_pages(1)
+                    ctx.register_companies(linked_new)
+                    await ctx.add_stats(pages=1, items=linked_new)
+                    await ctx.publish_progress(self.name)
+                    await ctx.log(
+                        LogLevel.INFO,
+                        f"Чекко: {label} (стр. {page}/{total_pages}) — найдено "
+                        f"{len(raw_records)}, новых компаний: {linked_new}, "
+                        f"обновлено: {updated}",
+                    )
+                    if page >= total_pages or not raw_records:
+                        break
+                    page += 1
+                    if await ctx.is_cancelled():
+                        return ProviderStatus.CANCELLED
         return ProviderStatus.COMPLETED
 
 

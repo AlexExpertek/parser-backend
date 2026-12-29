@@ -4,7 +4,7 @@ from typing import Literal
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.deps import get_current_user
+from app.api.deps import get_arq_pool, get_current_user
 from app.core.config import Settings, get_settings
 from app.db.models import User
 from app.db.session import get_session
@@ -173,10 +173,11 @@ async def create_mailing(
     payload: MailingCreateRequest,
     session: AsyncSession = Depends(get_session),
     settings: Settings = Depends(get_settings),
+    arq_pool=Depends(get_arq_pool),
     current_user: User = Depends(get_current_user),
 ) -> MailingDetailResponse:
     try:
-        mailing = await MailingService(session, settings).create(
+        mailing = await MailingService(session, settings, arq_pool=arq_pool).create(
             payload, current_user.username
         )
     except MailingValidationError as exc:
@@ -267,10 +268,11 @@ async def update_mailing(
     payload: MailingCreateRequest,
     session: AsyncSession = Depends(get_session),
     settings: Settings = Depends(get_settings),
+    arq_pool=Depends(get_arq_pool),
     current_user: User = Depends(get_current_user),
 ) -> MailingDetailResponse:
     try:
-        mailing = await MailingService(session, settings).update(
+        mailing = await MailingService(session, settings, arq_pool=arq_pool).update(
             mailing_id, payload, current_user.username
         )
     except MailingNotFoundError as exc:

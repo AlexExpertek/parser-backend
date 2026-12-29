@@ -10,6 +10,7 @@ import pytest
 import pytest_asyncio
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
 
 from app.api.deps import get_arq_pool, get_redis
 from app.core.config import Settings, get_settings
@@ -21,6 +22,7 @@ from app.db.models import (
     Industry,
     Item,
     ItemIndustry,
+    Mailing,
     Page,
     Source,
 )
@@ -28,6 +30,7 @@ from app.db.session import get_session
 from app.main import create_app
 from app.services.bitrix24 import BitrixError
 from app.services.checko import CheckoClient
+from app.services.mailing_service import MailingService
 
 pytestmark = pytest.mark.integration
 
@@ -40,6 +43,18 @@ class ApiEnv:
     db: Any
     redis: Any
     arq_pool: Any
+
+
+async def run_mailing_jobs(env: ApiEnv) -> int:
+    jobs = [job for job in env.arq_pool.jobs if job[0] == "run_mailing_job"]
+    env.arq_pool.jobs[:] = [
+        job for job in env.arq_pool.jobs if job[0] != "run_mailing_job"
+    ]
+    for function, args, _kwargs in jobs:
+        assert function == "run_mailing_job"
+        async with env.db.session_factory() as session:
+            await MailingService(session, env.db.settings).deliver(args[0])
+    return len(jobs)
 
 
 @pytest_asyncio.fixture
@@ -1172,6 +1187,79 @@ async def test_industry_sync_auto_links_only_updates_target_items(test_db: Any) 
     assert rows == [(item_two_id, industry.id)]
 
 
+async def test_industry_reclassify_keeps_product_contact_spheres(
+    api_env: ApiEnv,
+) -> None:
+    env = api_env
+    headers = await auth_headers(env)
+    async with env.db.session_factory() as session:
+        industry = Industry(name="Термообработка", keywords=[], parent_id=None)
+        source = Source(
+            key="contact_reclass_site",
+            name="Сайт",
+            base_url="https://reclass.example/",
+            start_urls=["https://reclass.example/"],
+            mode="http",
+            obey_robots=True,
+            include_patterns=[],
+            exclude_patterns=[],
+            product_link_patterns=[],
+            selectors={},
+            auth={},
+            enabled=True,
+        )
+        run = CrawlRun(status="completed", trigger="manual", params={})
+        session.add_all([industry, source, run])
+        await session.flush()
+        item = Item(
+            run_id=run.id,
+            source_id=source.id,
+            url="https://reclass.example/product/1",
+            name="Деталь",
+            description="Услуга: термообработка",
+            emails=[],
+            phones=[],
+            characteristics={},
+            keywords=[],
+            score=1.0,
+        )
+        contact = Contact(
+            run_id=run.id,
+            company_id=None,
+            email="client@reclass.example",
+            phone=None,
+            source_type="product",
+            source_url="https://reclass.example/product/1",
+            context_name="Деталь",
+        )
+        session.add_all([item, contact])
+        await session.commit()
+        industry_id = industry.id
+        run_id = run.id
+        contact_id = contact.id
+
+    updated = await env.client.put(
+        f"{API}/industries/{industry_id}",
+        headers=headers,
+        json={
+            "name": "Термообработка",
+            "parent_id": None,
+            "description": None,
+            "keywords": ["термообработка"],
+        },
+    )
+    assert updated.status_code == 200, updated.text
+
+    contacts = await env.client.get(
+        f"{API}/contacts", headers=headers, params={"run_id": run_id}
+    )
+    assert contacts.status_code == 200
+    item_contact = next(
+        contact for contact in contacts.json()["items"] if contact["id"] == contact_id
+    )
+    assert industry_id in {entry["id"] for entry in item_contact["industries"]}
+
+
 async def test_export_escapes_formula_values(api_env: ApiEnv) -> None:
     from io import BytesIO
 
@@ -1205,6 +1293,8 @@ async def test_export_escapes_formula_values(api_env: ApiEnv) -> None:
                 name="=1+1",
                 article="+cmd",
                 description="-2+3",
+                email=None,
+                phone="+7 (495) 123-45-67",
                 emails=[],
                 phones=[],
                 characteristics={},
@@ -1222,6 +1312,8 @@ async def test_export_escapes_formula_values(api_env: ApiEnv) -> None:
     assert "'=1+1" in csv_text
     assert "'+cmd" in csv_text
     assert "'-2+3" in csv_text
+    assert "+7 (495) 123-45-67" in csv_text
+    assert "'+7 (495) 123-45-67" not in csv_text
 
     xlsx_response = await env.client.get(
         f"{API}/items/export", headers=headers, params={"format": "xlsx"}
@@ -1232,6 +1324,7 @@ async def test_export_escapes_formula_values(api_env: ApiEnv) -> None:
     assert sheet.cell(row=2, column=2).value == "'=1+1"
     assert sheet.cell(row=2, column=2).data_type == "s"
     assert sheet.cell(row=2, column=3).value == "'+cmd"
+    assert sheet.cell(row=2, column=5).value == "+7 (495) 123-45-67"
     assert sheet.cell(row=2, column=8).value == "'-2+3"
 
 
@@ -1507,13 +1600,21 @@ async def test_mailing_attachments_upload_and_send(
     )
     assert created.status_code == 201, created.text
     created_body = created.json()
-    assert created_body["status"] == "completed"
+    assert created_body["status"] == "queued"
+    assert created_body["recipients"][0]["status"] == "pending"
     assert created_body["attachments_count"] == 2
     assert [item["filename"] for item in created_body["attachments"]] == [
         "presentation.pdf",
         "offer.docx",
     ]
     assert created_body["attachments"][0]["size"] == len(pdf_bytes)
+    assert await run_mailing_jobs(env) == 1
+    detail = await env.client.get(f"{API}/mailings/{created_body['id']}", headers=headers)
+    assert detail.status_code == 200
+    detail_body = detail.json()
+    assert detail_body["status"] == "completed"
+    assert detail_body["sent_count"] == 1
+    assert detail_body["recipients"][0]["status"] == "sent"
     assert sent and sent[0]["to_email"] == "klavrenuk@yandex.ru"
     sent_attachments = sent[0]["attachments"]
     assert sent_attachments == [
@@ -1605,8 +1706,14 @@ async def test_mailing_attachments_upload_and_send(
         },
     )
     assert sent_draft.status_code == 200, sent_draft.text
-    assert sent_draft.json()["status"] == "completed"
+    assert sent_draft.json()["status"] == "queued"
     assert sent_draft.json()["attachments_count"] == 1
+    assert await run_mailing_jobs(env) == 1
+    sent_draft_detail = await env.client.get(
+        f"{API}/mailings/{draft_id}", headers=headers
+    )
+    assert sent_draft_detail.json()["status"] == "completed"
+    assert sent_draft_detail.json()["sent_count"] == 1
     assert sent[-1]["attachments"] == [
         {
             "filename": "slides.pptx",
@@ -1974,24 +2081,30 @@ async def test_mailings_bitrix_send_draft_validation_and_history(
         },
     )
     assert created.status_code == 201, created.text
-    body = created.json()
-    mailing_id = body["id"]
-    assert body["status"] == "completed"
-    assert body["created_by"] == "admin"
-    assert body["recipients_count"] == 1
-    assert body["sent_count"] == 1
-    assert body["items_count"] == 1
-    assert body["started_at"] and body["finished_at"]
-    assert [recipient["email"] for recipient in body["recipients"]] == [
+    created_body = created.json()
+    mailing_id = created_body["id"]
+    assert created_body["status"] == "queued"
+    assert created_body["created_by"] == "admin"
+    assert created_body["recipients_count"] == 1
+    assert created_body["items_count"] == 1
+    assert [recipient["email"] for recipient in created_body["recipients"]] == [
         "klavrenuk@yandex.ru"
     ]
-    assert body["recipients"][0]["bitrix_id"] == "hardcoded"
+    assert created_body["recipients"][0]["bitrix_id"] == "hardcoded"
+    assert created_body["recipients"][0]["status"] == "pending"
+    assert created_body["items"][0]["item_id"] == item_id
+    assert created_body["items"][0]["name"] == "Алюминиевая лента"
+    assert created_body["items"][0]["article"] == "ART-1"
+    assert created_body["items"][0]["characteristics"] == {"Толщина": "0.5"}
+    assert await run_mailing_jobs(env) == 1
+    detail = await env.client.get(f"{API}/mailings/{mailing_id}", headers=headers)
+    assert detail.status_code == 200
+    body = detail.json()
+    assert body["status"] == "completed"
+    assert body["sent_count"] == 1
+    assert body["started_at"] and body["finished_at"]
     assert all(recipient["status"] == "sent" for recipient in body["recipients"])
     assert all(recipient["sent_at"] for recipient in body["recipients"])
-    assert body["items"][0]["item_id"] == item_id
-    assert body["items"][0]["name"] == "Алюминиевая лента"
-    assert body["items"][0]["article"] == "ART-1"
-    assert body["items"][0]["characteristics"] == {"Толщина": "0.5"}
     assert any("Письмо отправлено через Битрикс24" in log["message"] for log in body["logs"])
     assert sent_letters and sent_letters[0]["subject"] == "Алюминиевая лента"
     assert sent_letters[0]["to_email"] == "klavrenuk@yandex.ru"
@@ -2007,10 +2120,7 @@ async def test_mailings_bitrix_send_draft_validation_and_history(
     assert listed_body["total"] == 1
     assert listed_body["items"][0]["id"] == mailing_id
     assert listed_body["items"][0]["items_count"] == 1
-
-    detail = await env.client.get(f"{API}/mailings/{mailing_id}", headers=headers)
-    assert detail.status_code == 200
-    assert detail.json()["subject"] == "Алюминиевая лента"
+    assert body["subject"] == "Алюминиевая лента"
 
     missing_title = await env.client.post(
         f"{API}/mailings",
@@ -2109,13 +2219,12 @@ async def test_mailings_bitrix_send_draft_validation_and_history(
         },
     )
     assert multi.status_code == 201, multi.text
-    multi_body = multi.json()
-    assert multi_body["status"] == "completed"
-    assert multi_body["recipients_count"] == 3
-    assert multi_body["sent_count"] == 3
-    assert multi_body["error_count"] == 0
+    multi_created = multi.json()
+    multi_id = multi_created["id"]
+    assert multi_created["status"] == "queued"
+    assert multi_created["recipients_count"] == 3
     recipients_by_email = {
-        recipient["email"]: recipient for recipient in multi_body["recipients"]
+        recipient["email"]: recipient for recipient in multi_created["recipients"]
     }
     assert set(recipients_by_email) == {
         "client@client.example",
@@ -2131,6 +2240,15 @@ async def test_mailings_bitrix_send_draft_validation_and_history(
     )
     assert recipients_by_email["sales@client.example"]["name"] == "Алюминиевая лента"
     assert recipients_by_email["klavrenuk@yandex.ru"]["bitrix_id"] == "hardcoded"
+    assert all(
+        recipient["status"] == "pending" for recipient in multi_created["recipients"]
+    )
+    assert await run_mailing_jobs(env) == 1
+    multi_detail = await env.client.get(f"{API}/mailings/{multi_id}", headers=headers)
+    multi_body = multi_detail.json()
+    assert multi_body["status"] == "completed"
+    assert multi_body["sent_count"] == 3
+    assert multi_body["error_count"] == 0
     assert all(
         recipient["status"] == "sent" for recipient in multi_body["recipients"]
     )
@@ -2189,10 +2307,16 @@ async def test_mailings_bitrix_send_draft_validation_and_history(
         },
     )
     assert sent_draft.status_code == 200, sent_draft.text
-    assert sent_draft.json()["status"] == "completed"
-    assert sent_draft.json()["sent_count"] == 1
+    assert sent_draft.json()["status"] == "queued"
     assert sent_draft.json()["recipients"][0]["email"] == "klavrenuk@yandex.ru"
-    assert sent_draft.json()["recipients"][0]["status"] == "sent"
+    assert sent_draft.json()["recipients"][0]["status"] == "pending"
+    assert await run_mailing_jobs(env) == 1
+    sent_draft_detail = await env.client.get(
+        f"{API}/mailings/{draft_id}", headers=headers
+    )
+    assert sent_draft_detail.json()["status"] == "completed"
+    assert sent_draft_detail.json()["sent_count"] == 1
+    assert sent_draft_detail.json()["recipients"][0]["status"] == "sent"
     assert len(sent_letters) == 5
 
     edit_completed = await env.client.put(
@@ -2315,6 +2439,7 @@ async def test_mailing_with_companies_content(
     )
     assert created.status_code == 201, created.text
     body = created.json()
+    assert body["status"] == "queued"
     assert body["companies_count"] == 1
     assert body["items_count"] == 1
     assert len(body["items"]) == 1
@@ -2329,8 +2454,10 @@ async def test_mailing_with_companies_content(
     assert snapshot["region"] == "Москва"
     assert snapshot["emails"] == ["info@romashka.example"]
     assert snapshot["phones"] == ["+74951234567"]
-    assert body["status"] == "completed"
-    assert body["sent_count"] == 1
+    assert await run_mailing_jobs(env) == 1
+    detail = await env.client.get(f"{API}/mailings/{body['id']}", headers=headers)
+    assert detail.json()["status"] == "completed"
+    assert detail.json()["sent_count"] == 1
     assert len(sent_letters) == 1
     email_html = sent_letters[0]["body_html"]
     assert "Ступинский Торговый Дом" in email_html
@@ -2370,7 +2497,7 @@ async def test_mailing_with_companies_content(
     assert draft.json()["status"] == "draft"
 
 
-async def test_mailing_bitrix_delivery_failure_returns_502(
+async def test_mailing_delivery_failure_and_partial_async(
     api_env: ApiEnv, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     env = api_env
@@ -2405,9 +2532,9 @@ async def test_mailing_bitrix_delivery_failure_returns_502(
             "action": "send",
         },
     )
-    assert response.status_code == 502
-    assert "Битрикс24" in response.json()["detail"]
-    assert "From" in response.json()["detail"]
+    assert response.status_code == 201
+    assert response.json()["status"] == "queued"
+    assert await run_mailing_jobs(env) == 1
 
     listed = await env.client.get(f"{API}/mailings", headers=headers)
     assert listed.status_code == 200
@@ -2447,10 +2574,12 @@ async def test_mailing_bitrix_delivery_failure_returns_502(
             "action": "send",
         },
     )
-    assert failed_draft.status_code == 502
+    assert failed_draft.status_code == 200
+    assert failed_draft.json()["status"] == "queued"
+    assert await run_mailing_jobs(env) == 1
     retried = await env.client.get(f"{API}/mailings/{draft_id}", headers=headers)
     assert retried.status_code == 200
-    assert retried.json()["status"] == "draft"
+    assert retried.json()["status"] == "failed"
     assert retried.json()["error_count"] == 1
     assert retried.json()["recipients"][0]["status"] == "failed"
 
@@ -2478,7 +2607,12 @@ async def test_mailing_bitrix_delivery_failure_returns_502(
         },
     )
     assert partial.status_code == 201, partial.text
-    partial_body = partial.json()
+    assert partial.json()["status"] == "queued"
+    assert await run_mailing_jobs(env) == 1
+    partial_detail = await env.client.get(
+        f"{API}/mailings/{partial.json()['id']}", headers=headers
+    )
+    partial_body = partial_detail.json()
     assert partial_body["status"] == "completed"
     assert partial_body["recipients_count"] == 2
     assert partial_body["sent_count"] == 1
@@ -2493,6 +2627,69 @@ async def test_mailing_bitrix_delivery_failure_returns_502(
         "Ошибка отправки через Битрикс24 на bad@example.ru" in log["message"]
         for log in partial_body["logs"]
     )
+
+
+async def test_mailing_resume_does_not_resend_sent_recipients(
+    api_env: ApiEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env = api_env
+    sent_emails: list[str] = []
+
+    async def fake_send_email(
+        settings: Settings,
+        *,
+        to_email: str,
+        to_name: str | None = None,
+        subject: str,
+        body_html: str,
+        attachments: list[dict[str, str]] | None = None,
+    ) -> None:
+        sent_emails.append(to_email)
+
+    monkeypatch.setattr("app.services.mailing_service.send_email", fake_send_email)
+    headers = await auth_headers(env)
+    created = await env.client.post(
+        f"{API}/mailings",
+        headers=headers,
+        json={
+            "title": "Повтор после сбоя",
+            "subject": "Тема",
+            "emails": ["first@example.ru", "second@example.ru"],
+            "action": "send",
+        },
+    )
+    assert created.status_code == 201, created.text
+    mailing_id = created.json()["id"]
+    assert created.json()["status"] == "queued"
+
+    async with env.db.session_factory() as session:
+        mailing = await session.scalar(
+            select(Mailing)
+            .where(Mailing.id == mailing_id)
+            .options(selectinload(Mailing.recipients))
+        )
+        assert mailing is not None
+        assert [recipient.status for recipient in mailing.recipients] == [
+            "pending",
+            "pending",
+        ]
+        mailing.status = "running"
+        mailing.recipients[0].status = "sent"
+        mailing.recipients[1].status = "sending"
+        await session.commit()
+
+    assert await run_mailing_jobs(env) == 1
+    assert sent_emails == []
+    detail = await env.client.get(f"{API}/mailings/{mailing_id}", headers=headers)
+    assert detail.status_code == 200
+    body = detail.json()
+    assert body["status"] == "completed"
+    assert body["sent_count"] == 1
+    assert body["error_count"] == 1
+    recipients = {recipient["email"]: recipient for recipient in body["recipients"]}
+    assert recipients["first@example.ru"]["status"] == "sent"
+    assert recipients["second@example.ru"]["status"] == "failed"
+    assert "прервана" in (recipients["second@example.ru"]["error"] or "")
 
 
 async def test_mailings_filters_sorting_search_and_stats(
@@ -2588,6 +2785,7 @@ async def test_mailings_filters_sorting_search_and_stats(
     draft_id = draft.json()["id"]
     sent_id = sent.json()["id"]
     company_mailing_id = company_mailing.json()["id"]
+    assert await run_mailing_jobs(env) == 2
 
     searched = await env.client.get(
         f"{API}/mailings", headers=headers, params={"q": "АЛЬФА"}

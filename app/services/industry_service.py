@@ -123,10 +123,43 @@ class IndustryService:
                 )
                 if not contact_rows:
                     break
-                contact_mapping = {
-                    contact_id: classifier.match(context_name, company_name)
-                    for contact_id, context_name, company_name in contact_rows
-                }
+                item_keys = [
+                    (run_id, source_url, context_name)
+                    for _, context_name, _, run_id, source_url, source_type in contact_rows
+                    if (
+                        source_type == "product"
+                        and run_id is not None
+                        and source_url
+                        and context_name
+                    )
+                ]
+                item_contexts = await self.repo.list_item_contexts_for_contacts(item_keys)
+                contact_mapping: dict[int, list[int]] = {}
+                for (
+                    contact_id,
+                    context_name,
+                    company_name,
+                    run_id,
+                    source_url,
+                    source_type,
+                ) in contact_rows:
+                    item_data = None
+                    if (
+                        source_type == "product"
+                        and run_id is not None
+                        and source_url
+                        and context_name
+                    ):
+                        item_data = item_contexts.get((run_id, source_url, context_name))
+                    if item_data is not None:
+                        item_name, item_description, item_characteristics = item_data
+                        contact_mapping[contact_id] = classifier.match(
+                            item_name, item_description, item_characteristics
+                        )
+                    else:
+                        contact_mapping[contact_id] = classifier.match(
+                            context_name, company_name
+                        )
                 await contacts_repo.sync_auto_links(contact_mapping)
                 after_contact_id = contact_rows[-1][0]
                 if len(contact_rows) < batch_size:

@@ -218,16 +218,33 @@ class ContactRepository:
         *,
         after_id: int = 0,
         limit: int = 500,
-    ) -> list[tuple[int, str | None, str | None]]:
+    ) -> list[tuple[int, str | None, str | None, int | None, str | None, str | None]]:
         stmt = (
-            select(Contact.id, Contact.context_name, Company.name)
+            select(
+                Contact.id,
+                Contact.context_name,
+                Company.name,
+                Contact.run_id,
+                Contact.source_url,
+                Contact.source_type,
+            )
             .outerjoin(Company, Contact.company_id == Company.id)
             .where(Contact.id > after_id)
             .order_by(Contact.id)
             .limit(limit)
         )
         rows = (await self.session.execute(stmt)).all()
-        return [(int(row[0]), row[1], row[2]) for row in rows]
+        return [
+            (
+                int(row[0]),
+                row[1],
+                row[2],
+                int(row[3]) if row[3] is not None else None,
+                row[4],
+                row[5],
+            )
+            for row in rows
+        ]
 
     async def sync_auto_links(self, mapping: dict[int, list[int]]) -> None:
         if not mapping:

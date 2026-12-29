@@ -1,3 +1,5 @@
+from typing import Literal
+
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -9,6 +11,7 @@ from app.schemas.item import (
     ItemIndustriesUpdateRequest,
     ItemListResponse,
     ItemResponse,
+    ItemSortField,
 )
 from app.services.industry_service import (
     IndustryService,
@@ -25,6 +28,8 @@ async def list_items(
     source_id: int | None = Query(None),
     q: str | None = Query(None),
     industry_id: int | None = Query(None),
+    sort_by: ItemSortField | None = Query(None),
+    sort_order: Literal["asc", "desc"] = Query("desc"),
     limit: int = Query(50, ge=1, le=500),
     offset: int = Query(0, ge=0),
     session: AsyncSession = Depends(get_session),
@@ -35,6 +40,8 @@ async def list_items(
         source_id=source_id,
         q=q,
         industry_id=industry_id,
+        sort_by=sort_by,
+        sort_order=sort_order,
         limit=limit,
         offset=offset,
     )

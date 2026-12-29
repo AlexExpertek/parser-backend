@@ -1,3 +1,5 @@
+from typing import Literal
+
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -9,7 +11,7 @@ from app.db.session import get_session
 from app.repositories.items import ItemRepository
 from app.repositories.logs import LogRepository
 from app.repositories.runs import RunRepository
-from app.schemas.item import ItemListResponse, ItemResponse
+from app.schemas.item import ItemListResponse, ItemResponse, ItemSortField
 from app.schemas.run import (
     RunCreateRequest,
     RunListResponse,
@@ -117,6 +119,8 @@ async def get_run_items(
     source_id: int | None = Query(None),
     q: str | None = Query(None),
     industry_id: int | None = Query(None),
+    sort_by: ItemSortField | None = Query(None),
+    sort_order: Literal["asc", "desc"] = Query("desc"),
     limit: int = Query(50, ge=1, le=500),
     offset: int = Query(0, ge=0),
     session: AsyncSession = Depends(get_session),
@@ -129,6 +133,8 @@ async def get_run_items(
         source_id=source_id,
         q=q,
         industry_id=industry_id,
+        sort_by=sort_by,
+        sort_order=sort_order,
         limit=limit,
         offset=offset,
     )

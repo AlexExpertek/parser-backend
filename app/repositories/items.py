@@ -56,6 +56,44 @@ class ItemRepository:
                 conditions.append(false())
         return conditions
 
+    def _order_by(self, sort_by: str, sort_order: str) -> list[Any]:
+        ascending = sort_order == "asc"
+        if sort_by == "name":
+            expression: Any = func.lower(Item.name)
+        elif sort_by == "article":
+            expression = func.lower(Item.article)
+        elif sort_by == "contacts":
+            expression = func.lower(func.coalesce(Item.email, Item.phone, ""))
+        elif sort_by == "source":
+            source_name = (
+                select(Source.name).where(Source.id == Item.source_id).scalar_subquery()
+            )
+            expression = func.lower(source_name)
+        elif sort_by == "keywords":
+            first_keyword = Item.keywords[0].astext
+            expression = func.lower(func.coalesce(first_keyword, ""))
+        elif sort_by == "industries":
+            first_industry = (
+                select(Industry.name)
+                .select_from(ItemIndustry)
+                .join(Industry, Industry.id == ItemIndustry.industry_id)
+                .where(ItemIndustry.item_id == Item.id)
+                .correlate(Item)
+                .order_by(Industry.name)
+                .limit(1)
+                .scalar_subquery()
+            )
+            expression = func.lower(func.coalesce(first_industry, ""))
+        elif sort_by == "created_at":
+            expression = Item.created_at
+        else:
+            expression = Item.id
+        primary = expression.asc() if ascending else expression.desc()
+        if sort_by in ("name", "article"):
+            primary = primary.nulls_last()
+        tie_breaker = Item.id.asc() if ascending else Item.id.desc()
+        return [primary, tie_breaker]
+
     async def list_items(
         self,
         *,
@@ -63,6 +101,8 @@ class ItemRepository:
         source_id: int | None = None,
         q: str | None = None,
         industry_id: int | None = None,
+        sort_by: str | None = None,
+        sort_order: str = "desc",
         limit: int = 50,
         offset: int = 0,
     ) -> tuple[list[Item], int]:
@@ -75,7 +115,12 @@ class ItemRepository:
 
         count_stmt = select(func.count()).select_from(Item).where(*conditions)
         total = (await self.session.execute(count_stmt)).scalar_one()
-        stmt = select(Item).where(*conditions).order_by(Item.id.desc()).offset(offset).limit(limit)
+        stmt = select(Item).where(*conditions)
+        if sort_by is None:
+            stmt = stmt.order_by(Item.id.desc())
+        else:
+            stmt = stmt.order_by(*self._order_by(sort_by, sort_order))
+        stmt = stmt.offset(offset).limit(limit)
         items = list((await self.session.execute(stmt)).scalars().all())
         return items, int(total)
 

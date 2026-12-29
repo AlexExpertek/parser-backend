@@ -1,6 +1,7 @@
 import base64
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import httpx
@@ -18,6 +19,7 @@ from app.db.models import (
     CrawlRun,
     Industry,
     Item,
+    ItemIndustry,
     Page,
     Source,
 )
@@ -2573,5 +2575,144 @@ async def test_mailings_filters_sorting_search_and_stats(
 
     invalid_sort = await env.client.get(
         f"{API}/mailings", headers=headers, params={"sort_by": "password"}
+    )
+    assert invalid_sort.status_code == 422
+
+
+async def test_items_sorting_by_all_fields(api_env: ApiEnv) -> None:
+    env = api_env
+    headers = await auth_headers(env)
+    base_time = datetime(2026, 1, 1, tzinfo=UTC)
+    async with env.db.session_factory() as session:
+        source_a = Source(
+            key="sort_site_a",
+            name="Альфа",
+            base_url="https://sort-a.example/",
+            start_urls=["https://sort-a.example/"],
+            mode="http",
+            obey_robots=True,
+            include_patterns=[],
+            exclude_patterns=[],
+            product_link_patterns=[],
+            selectors={},
+            auth={},
+            enabled=True,
+        )
+        source_b = Source(
+            key="sort_site_b",
+            name="Бета",
+            base_url="https://sort-b.example/",
+            start_urls=["https://sort-b.example/"],
+            mode="http",
+            obey_robots=True,
+            include_patterns=[],
+            exclude_patterns=[],
+            product_link_patterns=[],
+            selectors={},
+            auth={},
+            enabled=True,
+        )
+        run = CrawlRun(status="completed", trigger="manual", params={})
+        industry_a = Industry(name="Авиация", keywords=[])
+        industry_b = Industry(name="Стройка", keywords=[])
+        session.add_all([source_a, source_b, run, industry_a, industry_b])
+        await session.flush()
+        item_a = Item(
+            run_id=run.id,
+            source_id=source_a.id,
+            url="https://sort-a.example/1",
+            name="Бета",
+            article="B-2",
+            email="b@example.ru",
+            emails=["b@example.ru"],
+            phones=[],
+            characteristics={},
+            keywords=["бета"],
+            score=1.0,
+            created_at=base_time,
+        )
+        item_b = Item(
+            run_id=run.id,
+            source_id=source_b.id,
+            url="https://sort-b.example/1",
+            name="Альфа",
+            article="A-1",
+            email="a@example.ru",
+            emails=["a@example.ru"],
+            phones=[],
+            characteristics={},
+            keywords=["альфа"],
+            score=1.0,
+            created_at=base_time + timedelta(days=1),
+        )
+        item_c = Item(
+            run_id=run.id,
+            source_id=source_b.id,
+            url="https://sort-b.example/2",
+            name=None,
+            article=None,
+            email="c@example.ru",
+            emails=["c@example.ru"],
+            phones=[],
+            characteristics={},
+            keywords=["гамма"],
+            score=1.0,
+            created_at=base_time + timedelta(days=2),
+        )
+        session.add_all([item_a, item_b, item_c])
+        await session.flush()
+        session.add_all(
+            [
+                ItemIndustry(item_id=item_a.id, industry_id=industry_b.id, is_manual=False),
+                ItemIndustry(item_id=item_b.id, industry_id=industry_a.id, is_manual=False),
+                ItemIndustry(item_id=item_c.id, industry_id=industry_b.id, is_manual=False),
+            ]
+        )
+        await session.commit()
+        run_id = run.id
+        id_a, id_b, id_c = item_a.id, item_b.id, item_c.id
+
+    expected_asc = {
+        "name": [id_b, id_a, id_c],
+        "article": [id_b, id_a, id_c],
+        "contacts": [id_b, id_a, id_c],
+        "source": [id_a, id_b, id_c],
+        "keywords": [id_b, id_a, id_c],
+        "industries": [id_b, id_a, id_c],
+        "created_at": [id_a, id_b, id_c],
+    }
+    for sort_by, expected in expected_asc.items():
+        response = await env.client.get(
+            f"{API}/items",
+            headers=headers,
+            params={"run_id": run_id, "sort_by": sort_by, "sort_order": "asc"},
+        )
+        assert response.status_code == 200, response.text
+        assert [entry["id"] for entry in response.json()["items"]] == expected
+
+    date_desc = await env.client.get(
+        f"{API}/runs/{run_id}/items",
+        headers=headers,
+        params={"sort_by": "created_at", "sort_order": "desc"},
+    )
+    assert date_desc.status_code == 200
+    assert [entry["id"] for entry in date_desc.json()["items"]] == [id_c, id_b, id_a]
+
+    name_desc = await env.client.get(
+        f"{API}/items",
+        headers=headers,
+        params={"run_id": run_id, "sort_by": "name", "sort_order": "desc"},
+    )
+    assert name_desc.status_code == 200
+    assert [entry["id"] for entry in name_desc.json()["items"]] == [id_a, id_b, id_c]
+
+    default_order = await env.client.get(
+        f"{API}/items", headers=headers, params={"run_id": run_id}
+    )
+    assert default_order.status_code == 200
+    assert [entry["id"] for entry in default_order.json()["items"]] == [id_c, id_b, id_a]
+
+    invalid_sort = await env.client.get(
+        f"{API}/items", headers=headers, params={"sort_by": "password"}
     )
     assert invalid_sort.status_code == 422

@@ -1,9 +1,20 @@
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.schemas.industry import IndustryBrief
+
+ItemSortField = Literal[
+    "name",
+    "article",
+    "contacts",
+    "source",
+    "keywords",
+    "industries",
+    "created_at",
+    "id",
+]
 
 
 class ItemResponse(BaseModel):

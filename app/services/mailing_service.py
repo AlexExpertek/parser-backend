@@ -1,8 +1,6 @@
 import base64
 import binascii
-import re
 from datetime import UTC, date, datetime
-from html import escape
 from typing import Any
 
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -29,8 +27,8 @@ from app.services.bitrix24 import (
     list_bitrix_recipients,
     send_email,
 )
+from app.services.email_template import render_email_html
 
-_SCRIPT_TAG_RE = re.compile(r"<\s*script[^>]*>.*?<\s*/\s*script\s*>", re.IGNORECASE | re.DOTALL)
 MAX_ATTACHMENT_SIZE = 10 * 1024 * 1024
 MAX_ATTACHMENTS = 10
 
@@ -432,53 +430,8 @@ class MailingService:
 
     @staticmethod
     def _build_body_html(mailing: Mailing) -> str:
-        parts: list[str] = []
-        if mailing.body:
-            if re.search(r"<[a-zA-Z][^>]*>", mailing.body):
-                parts.append(_SCRIPT_TAG_RE.sub("", mailing.body))
-            else:
-                text = escape(mailing.body).replace("\n", "<br>")
-                parts.append(f"<p>{text}</p>")
-        if mailing.items:
-            item_lines: list[str] = []
-            for item in mailing.items:
-                title = escape(item.name or f"Товар #{item.item_id}")
-                article = f" (арт. {escape(item.article)})" if item.article else ""
-                url = (
-                    f' — <a href="{escape(item.url, quote=True)}">'
-                    f"{escape(item.url)}</a>"
-                    if item.url
-                    else ""
-                )
-                chars = ""
-                if item.characteristics:
-                    chars = "".join(
-                        f"<li>{escape(str(key))}: {escape(str(value))}</li>"
-                        for key, value in item.characteristics.items()
-                    )
-                    chars = f"<ul>{chars}</ul>"
-                item_lines.append(f"<li>{title}{article}{url}{chars}</li>")
-            parts.append("<h3>Товары</h3><ul>" + "".join(item_lines) + "</ul>")
-        if mailing.companies:
-            company_lines: list[str] = []
-            for company in mailing.companies:
-                details: list[str] = []
-                if company.inn:
-                    details.append(f"ИНН {escape(company.inn)}")
-                if company.website:
-                    details.append(
-                        f'<a href="{escape(company.website, quote=True)}">'
-                        f"{escape(company.website)}</a>"
-                    )
-                if company.region:
-                    details.append(escape(company.region))
-                if company.emails:
-                    details.append(escape(", ".join(company.emails)))
-                if company.phones:
-                    details.append(escape(", ".join(company.phones)))
-                suffix = f" — {'; '.join(details)}" if details else ""
-                company_lines.append(f"<li>{escape(company.name)}{suffix}</li>")
-            parts.append("<h3>Компании</h3><ul>" + "".join(company_lines) + "</ul>")
-        if not parts:
-            parts.append(f"<p>{escape(mailing.subject)}</p>")
-        return "<html><body>" + "".join(parts) + "</body></html>"
+        return render_email_html(
+            subject=mailing.subject,
+            body=mailing.body,
+            attachments=[(item.filename, item.size) for item in mailing.attachments],
+        )

@@ -1327,7 +1327,13 @@ async def test_mailing_attachments_upload_and_send(
         body_html: str,
         attachments: list[dict[str, str]] | None = None,
     ) -> None:
-        sent.append({"to_email": to_email, "attachments": attachments or []})
+        sent.append(
+            {
+                "to_email": to_email,
+                "attachments": attachments or [],
+                "body_html": body_html,
+            }
+        )
 
     monkeypatch.setattr("app.services.mailing_service.send_email", fake_send_email)
 
@@ -1409,6 +1415,12 @@ async def test_mailing_attachments_upload_and_send(
             "data_base64": base64.b64encode(docx_bytes).decode("ascii"),
         },
     ]
+    email_html = str(sent[0]["body_html"])
+    assert "Ступинский Торговый Дом" in email_html
+    assert "Вложения" in email_html
+    assert "presentation.pdf" in email_html
+    assert "offer.docx" in email_html
+    assert "Предложение" in email_html
 
     listed = await env.client.get(f"{API}/mailings", headers=headers)
     assert listed.status_code == 200
@@ -1791,8 +1803,11 @@ async def test_mailings_bitrix_send_draft_validation_and_history(
     assert any("Письмо отправлено через Битрикс24" in log["message"] for log in body["logs"])
     assert sent_letters and sent_letters[0]["subject"] == "Алюминиевая лента"
     assert sent_letters[0]["to_email"] == "klavrenuk@yandex.ru"
-    assert "Алюминиевая лента" in sent_letters[0]["body_html"]
-    assert "<strong>Здравствуйте!</strong>" in sent_letters[0]["body_html"]
+    email_html = sent_letters[0]["body_html"]
+    assert "Ступинский Торговый Дом" in email_html
+    assert "Алюминиевая лента" in email_html
+    assert "Здравствуйте!" in email_html
+    assert "font-weight:bold" in email_html
 
     listed = await env.client.get(f"{API}/mailings", headers=headers)
     assert listed.status_code == 200
@@ -2125,8 +2140,9 @@ async def test_mailing_with_companies_content(
     assert body["status"] == "completed"
     assert body["sent_count"] == 1
     assert len(sent_letters) == 1
-    assert "ООО Ромашка" in sent_letters[0]["body_html"]
-    assert "Алюминиевая лента" in sent_letters[0]["body_html"]
+    email_html = sent_letters[0]["body_html"]
+    assert "Ступинский Торговый Дом" in email_html
+    assert "Предложение для компаний" in email_html
 
     listed = await env.client.get(f"{API}/mailings", headers=headers)
     assert listed.status_code == 200

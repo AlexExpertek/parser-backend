@@ -60,17 +60,17 @@ async def _call(webhook_url: str, method: str, payload: dict[str, Any]) -> Any:
             )
     except httpx.HTTPError as exc:
         raise BitrixError(f"Битрикс24 недоступен: {exc}") from exc
-    if response.status_code >= 400:
-        raise BitrixError(f"Битрикс24 вернул HTTP {response.status_code}")
     try:
         data = response.json()
-    except ValueError as exc:
-        raise BitrixError("Битрикс24 вернул некорректный ответ") from exc
-    if not isinstance(data, dict):
-        raise BitrixError("Битрикс24 вернул некорректный ответ")
-    if data.get("error"):
+    except ValueError:
+        data = None
+    if isinstance(data, dict) and data.get("error"):
         description = data.get("error_description") or data.get("error")
         raise BitrixError(f"Битрикс24: {description}")
+    if response.status_code >= 400:
+        raise BitrixError(f"Битрикс24 вернул HTTP {response.status_code}")
+    if not isinstance(data, dict):
+        raise BitrixError("Битрикс24 вернул некорректный ответ")
     return data.get("result")
 
 

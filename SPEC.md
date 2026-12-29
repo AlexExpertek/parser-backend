@@ -58,7 +58,7 @@ WebSocket, экспорт, рассылки, роли, мониторинг) + f
 - Поля товара: наименование, артикул, e-mail, телефон, описание, характеристики, URL страницы,
   источник, ключевые слова, скоринг (взвешенные баллы).
 - Несколько e-mail/телефонов на странице: сохраняются все уникальные (в `emails`/`phones`), первые значения — также в `email`/`phone`.
-- Авторизация: пользователи с ролями `admin` и `superadmin`. При старте из `.env` создаются
+- Авторизация: пользователи с ролями `admin` и `superadmin`. `admin` — пользователь системы (обычный рабочий доступ: задачи, контакты, рассылки); `superadmin` — разработчик-администратор (дополнительно доступны логи задач и мониторинг). При старте из `.env` создаются
   `admin / admin` (роль `admin`) и `superadmin / 0757` (роль `superadmin`); пароли хранятся как scrypt-хэш.
   Access-JWT (1 сутки) передаётся в `Authorization: Bearer`; при входе с `remember=true` выдаётся
   refresh-JWT (30 суток) в HttpOnly-cookie `pf_refresh_token`, обновление — `POST /auth/refresh`.
@@ -246,9 +246,9 @@ WebSocket, экспорт, рассылки, роли, мониторинг) + f
 
 ### 4.9. Авторизация и безопасность
 
-- Пользователи и роли: таблица `users` содержит поле `role` (`admin` / `superadmin`, по умолчанию `admin`). При старте `bootstrap_users` создаёт из `.env`:
-  - `ADMIN_USERNAME`/`ADMIN_PASSWORD` (по умолчанию `admin / admin`) с ролью `admin`;
-  - `SUPERADMIN_USERNAME`/`SUPERADMIN_PASSWORD` (по умолчанию `superadmin / 0757`) с ролью `superadmin`.
+- Пользователи и роли: таблица `users` содержит поле `role` (`admin` / `superadmin`, по умолчанию `admin`). `admin` — пользователь системы, `superadmin` — разработчик-администратор. При старте `bootstrap_users` создаёт из `.env`:
+  - `ADMIN_USERNAME`/`ADMIN_PASSWORD` (по умолчанию `admin / admin`) с ролью `admin` — пользователь;
+  - `SUPERADMIN_USERNAME`/`SUPERADMIN_PASSWORD` (по умолчанию `superadmin / 0757`) с ролью `superadmin` — разработчик-администратор.
   Если пользователь уже есть, пароль не перезаписывается; существующему `superadmin` роль приводится к `superadmin`.
   Пароли хранятся как `scrypt`-хэш (`hashlib.scrypt`, соль 16 байт).
 - Access-JWT: HS256, `sub=username`, `type=access`, срок `ACCESS_TOKEN_EXPIRE_MINUTES=1440` (24 ч), секрет `JWT_SECRET`. Передаётся в `Authorization: Bearer <token>`; WebSocket — в query `?token=` или заголовке `Authorization: Bearer`.
@@ -314,8 +314,8 @@ WebSocket, экспорт, рассылки, роли, мониторинг) + f
 
 ### 4.13. Роли и доступ
 
-- Роль хранится в `users.role` (`admin` / `superadmin`); миграция `0010_add_user_role` проставляет существующим пользователям `admin`.
-- При старте создаются оба аккаунта из `.env`: `admin / admin` (роль `admin`) и `superadmin / 0757` (роль `superadmin`); `GET /auth/me` отдаёт `role`.
+- Роль хранится в `users.role` (`admin` / `superadmin`); миграция `0010_add_user_role` проставляет существующим пользователям `admin`. Семантика ролей: `admin` — пользователь системы; `superadmin` — разработчик-администратор.
+- При старте создаются оба аккаунта из `.env`: `admin / admin` (роль `admin` — пользователь) и `superadmin / 0757` (роль `superadmin` — разработчик-администратор); `GET /auth/me` отдаёт `role`.
 - Разграничение реализовано только в UI:
   - вкладка «Логи» в карточке задачи и запрос `GET /runs/{id}/logs` с фронтенда — только для `superadmin`; обычный `admin` видит вместо вкладок блок контактов задачи и логов не запрашивает;
   - пункт меню «Мониторинг» (в самом низу меню) и маршрут `/monitoring` — только для `superadmin`; при прямом переходе `admin` перенаправляется на `/tasks`.
@@ -796,7 +796,7 @@ E2E-тесты в браузере и CI пока вне текущего эта
 - **Надёжность/безопасность:** advisory-lock для версий `search_settings` и пересчёта сфер, отмена завершённых задач отклоняется без установки Redis-ключа, экспорт защищён от formula injection, дедупликация компаний по названию учитывает ICU-коллацию для кириллицы.
 - **Скоринг — взвешенные баллы, не процент:** `score` остаётся в API и экспорте, но в UI скрыт (удалён из таблиц товаров, карточки товара, выбора товаров для рассылки и предпросмотра настроек поиска).
 - **Настройки поиска (глобальные + per-run):** добавлена таблица `search_settings` (версии, активная версия, автор, комментарий), API `GET/PUT /search-settings`, `/history`, `/{version}/restore`, `/preview`; `POST /runs` принимает `search_config` (снимок для конкретного запуска), глобальный снимок также сохраняется в `crawl_runs.params["search_config"]`; воркер использует снимок.
-- **JWT и роли:** все административные эндпоинты защищены JWT (`get_current_user`); добавлены роли `admin`/`superadmin` (миграция `0010_add_user_role`), аккаунты `admin/admin` и `superadmin/0757`. На backend разграничения прав по ролям нет; роли используются в UI (логи в карточке задачи и страница мониторинга — только `superadmin`).
+- **JWT и роли:** все административные эндпоинты защищены JWT (`get_current_user`); добавлены роли `admin`/`superadmin` (миграция `0010_add_user_role`), аккаунты `admin/admin` (пользователь) и `superadmin/0757` (разработчик-администратор). На backend разграничения прав по ролям нет; роли используются в UI (логи в карточке задачи и страница мониторинга — только `superadmin`).
 - **Refresh-token авторизация:** при входе с `remember=true` выдаётся refresh-JWT (30 суток) в HttpOnly-cookie `pf_refresh_token`; `POST /auth/refresh` обновляет access-token и cookie, `POST /auth/logout` удаляет cookie. Пароль в `localStorage` не хранится (старый ключ `pf_remembered_login` очищается на frontend).
 - **Контакты:** таблица `contacts` (миграция `0011_contacts`), сбор e-mail/телефонов из найденных товаров (обход, `source_type=product`) и компаний (Checko/Google/каталоги/enrich), дедупликация, API `GET /contacts` с фильтрами (`q`, `source_type`, `email_only`, `run_id`, `company_id`, `industry_id`) и экспорт CSV/XLSX; классификация контактов по сферам и связь `contact_industries` (миграция `0013_contact_industries`).
 - **Рассылки:** добавлены таблицы `mailings`, `mailing_recipients`, `mailing_items`, `mailing_companies`, `mailing_logs` (миграции `0007`–`0009`), `mailing_attachments` (миграция `0012_mailing_attachments`) и `mailing_images` (миграция `0014_mailing_images`); в одной рассылке допустимы и товары, и компании одновременно (`content_type` удалён); получатели — выбранные контакты (`contact_ids`) и/или e-mail (`emails`, в UI по умолчанию `klavrenuk@yandex.ru`), отправка через Битрикс24 (`crm.activity.add`, `DESCRIPTION_TYPE=3`, `MESSAGE_FROM` — `info@tdsm.ru`) каждому получателю, вложения (до 10 файлов по 10 МБ) передаются в `FILES`, частичная ошибка → `completed` с `error_count > 0`, полная → `failed`/`502`; редактировать/удалять можно только черновики; HTML-шаблон письма в корпоративных цветах (`email_template.py`) с темой, текстом, вложениями и скрытием метки Битрикса `<!--`; изображения загружаются в `mailing_images` (PNG/JPEG/GIF/WEBP до 5 МБ) и отдаются публичным `GET /mailings/images/{token}`; для отображения у получателя задаётся `PUBLIC_BASE_URL` (localhost-ссылки не открываются извне); удаление непривязанных вложений (`DELETE /mailings/attachments/{id}`) и очистка сирот старше суток.

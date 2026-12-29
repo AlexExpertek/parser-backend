@@ -132,7 +132,7 @@ async def send_email(
     fields = {
         "SUBJECT": subject,
         "DESCRIPTION": body_html,
-        "DESCRIPTION_TYPE": 2,
+        "DESCRIPTION_TYPE": 3,
         "COMPLETED": "Y",
         "DIRECTION": 2,
         "OWNER_ID": contact_id,

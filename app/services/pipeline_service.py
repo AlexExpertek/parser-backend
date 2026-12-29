@@ -13,7 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from app.core.config import Settings
 from app.core.exceptions import FetchError, SourceAuthError
 from app.db.enums import FetchMode, LogLevel, RunStatus
-from app.db.models import Contact, Item, ItemIndustry, Page
+from app.db.models import Contact, ContactIndustry, Item, ItemIndustry, Page
 from app.parser.config import KeywordConfig, SourceConfig, load_keywords
 from app.parser.dedupe.dedupe import DedupeTracker
 from app.parser.discovery.links import LinkFilter, extract_links
@@ -569,6 +569,8 @@ class PipelineService:
                     page.is_relevant = True
                     await items_repo.bulk_add(new_items)
                     industry_links: list[ItemIndustry] = []
+                    contact_rows: list[Contact] = []
+                    contact_matched: dict[int, list[int]] = {}
                     for item in new_items:
                         matched_ids = industry_classifier.match(
                             item.name,
@@ -579,13 +581,21 @@ class PipelineService:
                             industry_links.append(
                                 ItemIndustry(item_id=item.id, industry_id=industry_id)
                             )
+                        for contact in self._contacts_from_item(item):
+                            contact_rows.append(contact)
+                            contact_matched[id(contact)] = matched_ids
                     if industry_links:
                         await items_repo.bulk_add_industry_links(industry_links)
-                    contact_rows: list[Contact] = []
-                    for item in new_items:
-                        contact_rows.extend(self._contacts_from_item(item))
                     if contact_rows:
-                        await contacts_repo.add_unique(contact_rows)
+                        added_contacts = await contacts_repo.add_unique(contact_rows)
+                        for contact in added_contacts:
+                            for industry_id in contact_matched.get(id(contact), []):
+                                session.add(
+                                    ContactIndustry(
+                                        contact_id=contact.id,
+                                        industry_id=industry_id,
+                                    )
+                                )
                     items_delta += len(new_items)
 
             await session.commit()

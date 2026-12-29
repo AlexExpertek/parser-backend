@@ -21,6 +21,7 @@ from app.services.company_providers import (
     ProviderSearchParams,
     ProviderStatus,
 )
+from app.services.contact_industries import classify_contacts
 from app.services.event_bus import EventBus, cancel_key
 from app.services.google_search import GoogleSearchClient
 
@@ -336,7 +337,8 @@ class CompanySearchService:
                             )
                         )
             if contact_rows:
-                await ContactRepository(session).add_unique(contact_rows)
+                added_contacts = await ContactRepository(session).add_unique(contact_rows)
+                await classify_contacts(session, added_contacts)
             await repo.commit()
         return linked_new, updated
 

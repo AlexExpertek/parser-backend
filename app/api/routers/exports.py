@@ -41,6 +41,7 @@ async def export_contacts(
     q: str | None = Query(None),
     source_type: str | None = Query(None),
     email_only: bool = Query(False),
+    industry_id: int | None = Query(None),
     format: str = Query("csv", pattern="^(csv|xlsx)$"),
     session: AsyncSession = Depends(get_session),
     _: User = Depends(get_current_user),
@@ -52,6 +53,7 @@ async def export_contacts(
         q=q,
         source_type=source_type,
         email_only=email_only,
+        industry_id=industry_id,
     )
     return Response(
         content=payload,

@@ -17,6 +17,7 @@ async def list_contacts(
     q: str | None = Query(None),
     source_type: str | None = Query(None),
     email_only: bool = Query(False),
+    industry_id: int | None = Query(None),
     limit: int = Query(50, ge=1, le=500),
     offset: int = Query(0, ge=0),
     session: AsyncSession = Depends(get_session),
@@ -28,6 +29,7 @@ async def list_contacts(
         q=q,
         source_type=source_type,
         email_only=email_only,
+        industry_id=industry_id,
         limit=limit,
         offset=offset,
     )

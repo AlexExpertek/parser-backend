@@ -9,6 +9,7 @@ from app.db.base import Base
 
 if TYPE_CHECKING:
     from app.db.models.company import Company
+    from app.db.models.industry import Industry
 
 
 class Contact(Base):
@@ -31,6 +32,11 @@ class Contact(Base):
     )
 
     company: Mapped["Company | None"] = relationship(lazy="selectin")
+    industries: Mapped[list["Industry"]] = relationship(
+        secondary="contact_industries",
+        lazy="selectin",
+        order_by="Industry.name",
+    )
 
     @property
     def company_name(self) -> str | None:

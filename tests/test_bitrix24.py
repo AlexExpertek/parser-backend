@@ -49,7 +49,7 @@ async def test_send_email_uses_hardcoded_sender_and_recipient(
     fields = calls[2][1]["fields"]
     assert fields["SUBJECT"] == "Тема письма"
     assert fields["DESCRIPTION"] == "<p>Текст</p>"
-    assert fields["DESCRIPTION_TYPE"] == 2
+    assert fields["DESCRIPTION_TYPE"] == 3
     assert fields["COMPLETED"] == "Y"
     assert fields["DIRECTION"] == 2
     assert fields["TYPE_ID"] == 4

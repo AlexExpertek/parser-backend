@@ -1,13 +1,14 @@
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.models import Industry, Item
-from app.parser.filter.industries import IndustryClassifier, IndustryRule
+from app.repositories.contacts import ContactRepository
 from app.repositories.industries import IndustryRepository
 from app.schemas.industry import (
     IndustryCreateRequest,
     IndustryResponse,
     IndustryUpdateRequest,
 )
+from app.services.contact_industries import load_industry_classifier
 
 
 class IndustryNotFoundError(LookupError):
@@ -93,17 +94,7 @@ class IndustryService:
             await self.reclassify_items()
 
     async def reclassify_items(self) -> None:
-        industries = await self.repo.list_all()
-        rules = [
-            IndustryRule(
-                id=row.id,
-                parent_id=row.parent_id,
-                name=row.name,
-                keywords=tuple(row.keywords or []),
-            )
-            for row in industries
-        ]
-        classifier = IndustryClassifier(rules)
+        classifier = await load_industry_classifier(self.session)
         await self.repo.acquire_reclassify_lock()
         try:
             after_id = 0
@@ -122,6 +113,23 @@ class IndustryService:
                 await self.repo.sync_auto_links(mapping)
                 after_id = rows[-1][0]
                 if len(rows) < batch_size:
+                    break
+            contacts_repo = ContactRepository(self.session)
+            after_contact_id = 0
+            while True:
+                contact_rows = await contacts_repo.list_contacts_for_classification(
+                    after_id=after_contact_id,
+                    limit=batch_size,
+                )
+                if not contact_rows:
+                    break
+                contact_mapping = {
+                    contact_id: classifier.match(context_name, company_name)
+                    for contact_id, context_name, company_name in contact_rows
+                }
+                await contacts_repo.sync_auto_links(contact_mapping)
+                after_contact_id = contact_rows[-1][0]
+                if len(contact_rows) < batch_size:
                     break
         finally:
             await self.repo.release_reclassify_lock()

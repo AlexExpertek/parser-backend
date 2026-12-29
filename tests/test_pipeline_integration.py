@@ -11,7 +11,16 @@ import pytest
 from sqlalchemy import select
 
 from app.db.enums import RunStatus
-from app.db.models import Contact, CrawlRun, Industry, Item, Page, RunLog, Source
+from app.db.models import (
+    Contact,
+    ContactIndustry,
+    CrawlRun,
+    Industry,
+    Item,
+    Page,
+    RunLog,
+    Source,
+)
 from app.parser.config import KeywordConfig, WeightedTerm
 from app.repositories.search_settings import SearchSettingsRepository
 from app.services.pipeline_service import PipelineService
@@ -206,6 +215,15 @@ async def test_pipeline_crawls_db_source_with_search_snapshot(
         contacts = list(
             (await session.scalars(select(Contact).where(Contact.run_id == run_id))).all()
         )
+        contact_links = list(
+            (
+                await session.scalars(
+                    select(ContactIndustry).where(
+                        ContactIndustry.contact_id.in_([contact.id for contact in contacts])
+                    )
+                )
+            ).all()
+        )
         logs = list((await session.scalars(select(RunLog).where(RunLog.run_id == run_id))).all())
 
     assert {page.url for page in pages} == {
@@ -246,6 +264,10 @@ async def test_pipeline_crawls_db_source_with_search_snapshot(
     phone_contact = next(contact for contact in contacts if contact.phone)
     assert phone_contact.email is None
     assert "495" in phone_contact.phone
+    assert {link.contact_id for link in contact_links} == {
+        contact.id for contact in contacts
+    }
+    assert {link.industry_id for link in contact_links} == {industry_id}
 
     assert any(log.message == "Обход завершён" for log in logs)
     assert all(log.level != "error" for log in logs)

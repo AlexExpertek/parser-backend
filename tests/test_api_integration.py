@@ -10,7 +10,16 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_arq_pool, get_redis
 from app.core.config import Settings, get_settings
-from app.db.models import Company, Contact, CrawlRun, Item, Page, Source
+from app.db.models import (
+    Company,
+    Contact,
+    ContactIndustry,
+    CrawlRun,
+    Industry,
+    Item,
+    Page,
+    Source,
+)
 from app.db.session import get_session
 from app.main import create_app
 from app.services.bitrix24 import BitrixError
@@ -1481,6 +1490,115 @@ async def test_mailing_attachments_upload_and_send(
             "data_base64": base64.b64encode(b"slides").decode("ascii"),
         }
     ]
+
+
+async def test_contacts_industry_classification_filter_and_export(api_env: ApiEnv) -> None:
+    from app.services.industry_service import IndustryService
+
+    env = api_env
+    headers = await auth_headers(env)
+    async with env.db.session_factory() as session:
+        construction = Industry(name="Строительство", keywords=[])
+        facades = Industry(
+            name="фасадные системы",
+            parent_id=None,
+            keywords=["фасад", "фасадный"],
+        )
+        shipbuilding = Industry(name="Судостроение", keywords=["судостроение"])
+        session.add_all([construction, shipbuilding])
+        await session.flush()
+        facades.parent_id = construction.id
+        run = CrawlRun(status="completed", trigger="manual", params={})
+        session.add_all([facades, run])
+        await session.flush()
+        fasad_contact = Contact(
+            run_id=run.id,
+            email="fasad@example.ru",
+            source_type="product",
+            source_url="https://example.ru/fasady",
+            context_name="Алюминиевые фасадные системы",
+        )
+        sud_contact = Contact(
+            run_id=run.id,
+            email="sud@example.ru",
+            source_type="product",
+            source_url="https://example.ru/suda",
+            context_name="Листы для судостроения",
+        )
+        other_contact = Contact(
+            run_id=run.id,
+            phone="+7 495 000-00-01",
+            source_type="product",
+            source_url="https://example.ru/other",
+            context_name="Прочее оборудование",
+        )
+        session.add_all([fasad_contact, sud_contact, other_contact])
+        await session.commit()
+        construction_id = construction.id
+        facades_id = facades.id
+        shipbuilding_id = shipbuilding.id
+        fasad_contact_id = fasad_contact.id
+
+        await IndustryService(session).reclassify_items()
+
+    async with env.db.session_factory() as session:
+        links = list(
+            (
+                await session.scalars(
+                    select(ContactIndustry).where(
+                        ContactIndustry.contact_id.in_(
+                            [fasad_contact_id, sud_contact.id, other_contact.id]
+                        )
+                    )
+                )
+            ).all()
+        )
+    links_by_contact: dict[int, set[int]] = {}
+    for link in links:
+        links_by_contact.setdefault(link.contact_id, set()).add(link.industry_id)
+    assert links_by_contact.get(fasad_contact_id) == {facades_id}
+    assert links_by_contact.get(sud_contact.id) == {shipbuilding_id}
+    assert other_contact.id not in links_by_contact
+
+    by_parent = await env.client.get(
+        f"{API}/contacts", headers=headers, params={"industry_id": construction_id}
+    )
+    assert by_parent.status_code == 200
+    body = by_parent.json()
+    assert body["total"] == 1
+    item = body["items"][0]
+    assert item["email"] == "fasad@example.ru"
+    assert item["industries"] == [{"id": facades_id, "name": "фасадные системы"}]
+
+    by_child = await env.client.get(
+        f"{API}/contacts", headers=headers, params={"industry_id": facades_id}
+    )
+    assert by_child.status_code == 200
+    assert by_child.json()["total"] == 1
+
+    by_ship = await env.client.get(
+        f"{API}/contacts", headers=headers, params={"industry_id": shipbuilding_id}
+    )
+    assert by_ship.status_code == 200
+    assert by_ship.json()["items"][0]["email"] == "sud@example.ru"
+
+    missing_industry = await env.client.get(
+        f"{API}/contacts", headers=headers, params={"industry_id": 999999}
+    )
+    assert missing_industry.status_code == 200
+    assert missing_industry.json()["total"] == 0
+
+    export_response = await env.client.get(
+        f"{API}/contacts/export",
+        headers=headers,
+        params={"industry_id": construction_id, "format": "csv"},
+    )
+    assert export_response.status_code == 200
+    export_text = export_response.content.decode("utf-8-sig")
+    assert "Сферы" in export_text.splitlines()[0]
+    assert "fasad@example.ru" in export_text
+    assert "фасадные системы" in export_text
+    assert "sud@example.ru" not in export_text
 
 
 async def test_cancel_finished_run_is_not_accepted(api_env: ApiEnv) -> None:

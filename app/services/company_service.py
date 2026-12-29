@@ -14,6 +14,7 @@ from app.services.checko import (
     parse_checko_company_details,
     website_domain,
 )
+from app.services.contact_industries import classify_contacts
 from app.services.source_service import SourceService
 
 
@@ -118,7 +119,8 @@ class CompanyService:
                 )
             )
         if contact_rows:
-            await ContactRepository(self.session).add_unique(contact_rows)
+            added_contacts = await ContactRepository(self.session).add_unique(contact_rows)
+            await classify_contacts(self.session, added_contacts)
         await self.repo.commit()
         await self.session.refresh(company)
         return company

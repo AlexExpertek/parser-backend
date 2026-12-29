@@ -28,6 +28,20 @@ class Industry(Base):
     )
 
 
+class ContactIndustry(Base):
+    __tablename__ = "contact_industries"
+
+    contact_id: Mapped[int] = mapped_column(
+        ForeignKey("contacts.id", ondelete="CASCADE"), primary_key=True
+    )
+    industry_id: Mapped[int] = mapped_column(
+        ForeignKey("industries.id", ondelete="CASCADE"), primary_key=True, index=True
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, server_default=text("now()"), nullable=False
+    )
+
+
 class ItemIndustry(Base):
     __tablename__ = "item_industries"
 

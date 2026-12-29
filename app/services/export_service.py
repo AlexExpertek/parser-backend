@@ -25,6 +25,7 @@ CONTACT_EXPORT_COLUMNS = [
     "Контекст",
     "URL источника",
     "Задача",
+    "Сферы",
     "Дата",
 ]
 
@@ -163,6 +164,7 @@ class ExportService:
         q: str | None = None,
         source_type: str | None = None,
         email_only: bool = False,
+        industry_id: int | None = None,
     ) -> tuple[bytes, str, str]:
         contacts = await self.contacts.export_contacts(
             run_id=run_id,
@@ -170,6 +172,7 @@ class ExportService:
             q=q,
             source_type=source_type,
             email_only=email_only,
+            industry_id=industry_id,
         )
         rows: list[list[object]] = []
         for contact in contacts:
@@ -183,6 +186,12 @@ class ExportService:
                     contact.context_name or "",
                     contact.source_url or "",
                     contact.run_id if contact.run_id is not None else "",
+                    ", ".join(
+                        sorted(
+                            (industry.name for industry in contact.industries),
+                            key=str.lower,
+                        )
+                    ),
                     contact.created_at.isoformat() if contact.created_at else "",
                 ]
             )

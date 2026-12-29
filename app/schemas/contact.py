@@ -2,6 +2,8 @@ from datetime import datetime
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from app.schemas.industry import IndustryBrief
+
 
 class ContactResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
@@ -15,6 +17,7 @@ class ContactResponse(BaseModel):
     source_type: str
     source_url: str | None = None
     context_name: str | None = None
+    industries: list[IndustryBrief] = Field(default_factory=list)
     created_at: datetime
 
 

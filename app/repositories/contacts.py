@@ -1,10 +1,11 @@
 from typing import Any
 
-from sqlalchemy import func, or_, select
+from sqlalchemy import delete, false, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
-from app.db.models import Company, Contact
+from app.db.models import Company, Contact, ContactIndustry, Industry
+from app.repositories.industries import IndustryRepository
 
 CONTACT_SOURCE_TYPES = ("product", "company_site", "checko", "catalog")
 
@@ -33,14 +34,15 @@ class ContactRepository:
     def __init__(self, session: AsyncSession) -> None:
         self.session = session
 
-    @staticmethod
-    def _conditions(
+    async def _conditions(
+        self,
         *,
         run_id: int | None = None,
         company_id: int | None = None,
         q: str | None = None,
         source_type: str | None = None,
         email_only: bool = False,
+        industry_id: int | None = None,
     ) -> list[Any]:
         conditions: list[Any] = []
         if run_id is not None:
@@ -62,6 +64,12 @@ class ContactRepository:
                     Contact.company.has(Company.name.ilike(pattern)),
                 )
             )
+        if industry_id is not None:
+            subtree_ids = await IndustryRepository(self.session).subtree_ids(industry_id)
+            if subtree_ids:
+                conditions.append(Contact.industries.any(Industry.id.in_(subtree_ids)))
+            else:
+                conditions.append(false())
         return conditions
 
     async def list_contacts(
@@ -72,22 +80,27 @@ class ContactRepository:
         q: str | None = None,
         source_type: str | None = None,
         email_only: bool = False,
+        industry_id: int | None = None,
         limit: int = 50,
         offset: int = 0,
     ) -> tuple[list[Contact], int]:
-        conditions = self._conditions(
+        conditions = await self._conditions(
             run_id=run_id,
             company_id=company_id,
             q=q,
             source_type=source_type,
             email_only=email_only,
+            industry_id=industry_id,
         )
         count_stmt = select(func.count()).select_from(Contact).where(*conditions)
         total = int((await self.session.execute(count_stmt)).scalar_one())
         stmt = (
             select(Contact)
             .where(*conditions)
-            .options(selectinload(Contact.company))
+            .options(
+                selectinload(Contact.company),
+                selectinload(Contact.industries),
+            )
             .order_by(Contact.id.desc())
             .offset(offset)
             .limit(limit)
@@ -101,7 +114,10 @@ class ContactRepository:
         stmt = (
             select(Contact)
             .where(Contact.id.in_(contact_ids))
-            .options(selectinload(Contact.company))
+            .options(
+                selectinload(Contact.company),
+                selectinload(Contact.industries),
+            )
         )
         return list((await self.session.scalars(stmt)).all())
 
@@ -113,23 +129,28 @@ class ContactRepository:
         q: str | None = None,
         source_type: str | None = None,
         email_only: bool = False,
+        industry_id: int | None = None,
     ) -> list[Contact]:
-        conditions = self._conditions(
+        conditions = await self._conditions(
             run_id=run_id,
             company_id=company_id,
             q=q,
             source_type=source_type,
             email_only=email_only,
+            industry_id=industry_id,
         )
         stmt = (
             select(Contact)
             .where(*conditions)
-            .options(selectinload(Contact.company))
+            .options(
+                selectinload(Contact.company),
+                selectinload(Contact.industries),
+            )
             .order_by(Contact.id)
         )
         return list((await self.session.scalars(stmt)).all())
 
-    async def add_unique(self, contacts: list[Contact]) -> int:
+    async def add_unique(self, contacts: list[Contact]) -> list[Contact]:
         unique: dict[tuple[Any, ...], Contact] = {}
         for contact in contacts:
             if not contact.email and not contact.phone:
@@ -145,7 +166,7 @@ class ContactRepository:
             )
             unique.setdefault(key, contact)
         if not unique:
-            return 0
+            return []
 
         run_ids = {item.run_id for item in unique.values() if item.run_id is not None}
         company_ids = {
@@ -181,13 +202,43 @@ class ContactRepository:
                     )
                 )
 
-        added = 0
+        added: list[Contact] = []
         for key, contact in unique.items():
             if key in existing_keys:
                 continue
             self.session.add(contact)
             existing_keys.add(key)
-            added += 1
+            added.append(contact)
         if added:
             await self.session.flush()
         return added
+
+    async def list_contacts_for_classification(
+        self,
+        *,
+        after_id: int = 0,
+        limit: int = 500,
+    ) -> list[tuple[int, str | None, str | None]]:
+        stmt = (
+            select(Contact.id, Contact.context_name, Company.name)
+            .outerjoin(Company, Contact.company_id == Company.id)
+            .where(Contact.id > after_id)
+            .order_by(Contact.id)
+            .limit(limit)
+        )
+        rows = (await self.session.execute(stmt)).all()
+        return [(int(row[0]), row[1], row[2]) for row in rows]
+
+    async def sync_auto_links(self, mapping: dict[int, list[int]]) -> None:
+        if not mapping:
+            return
+        contact_ids = list(mapping.keys())
+        await self.session.execute(
+            delete(ContactIndustry).where(ContactIndustry.contact_id.in_(contact_ids))
+        )
+        for contact_id, industry_ids in mapping.items():
+            for industry_id in dict.fromkeys(industry_ids):
+                self.session.add(
+                    ContactIndustry(contact_id=contact_id, industry_id=industry_id)
+                )
+        await self.session.commit()

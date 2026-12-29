@@ -58,6 +58,22 @@ async def upload_mailing_attachment(
     return MailingAttachmentResponse.model_validate(attachment)
 
 
+@router.delete("/attachments/{attachment_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def delete_mailing_attachment(
+    attachment_id: int,
+    session: AsyncSession = Depends(get_session),
+    settings: Settings = Depends(get_settings),
+    _: User = Depends(get_current_user),
+) -> Response:
+    try:
+        await MailingService(session, settings).delete_orphan_attachment(attachment_id)
+    except MailingNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except MailingConflictError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
 @router.get("", response_model=MailingListResponse)
 async def list_mailings(
     limit: int = Query(20, ge=1, le=100),

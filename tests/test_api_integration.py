@@ -1503,6 +1503,34 @@ async def test_mailing_attachments_upload_and_send(
         }
     ]
 
+    orphan_upload = await env.client.post(
+        f"{API}/mailings/attachments",
+        headers=headers,
+        json={
+            "filename": "orphan.pdf",
+            "content_type": "application/pdf",
+            "data_base64": base64.b64encode(b"orphan").decode("ascii"),
+        },
+    )
+    assert orphan_upload.status_code == 201
+    orphan_id = orphan_upload.json()["id"]
+
+    deleted_orphan = await env.client.delete(
+        f"{API}/mailings/attachments/{orphan_id}",
+        headers=headers,
+    )
+    assert deleted_orphan.status_code == 204
+    deleted_again = await env.client.delete(
+        f"{API}/mailings/attachments/{orphan_id}",
+        headers=headers,
+    )
+    assert deleted_again.status_code == 404
+    delete_attached = await env.client.delete(
+        f"{API}/mailings/attachments/{attachment_three_id}",
+        headers=headers,
+    )
+    assert delete_attached.status_code == 409
+
 
 async def test_contacts_industry_classification_filter_and_export(api_env: ApiEnv) -> None:
     from app.services.industry_service import IndustryService

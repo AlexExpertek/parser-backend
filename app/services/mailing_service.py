@@ -1,8 +1,9 @@
 import base64
 import binascii
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
+from sqlalchemy import delete
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import Settings, get_settings
@@ -111,6 +112,12 @@ class MailingService:
         if len(data) > MAX_ATTACHMENT_SIZE:
             raise MailingValidationError("Размер файла превышает 10 МБ")
         content_type = payload.content_type.strip() if payload.content_type else None
+        await self.session.execute(
+            delete(MailingAttachment).where(
+                MailingAttachment.mailing_id.is_(None),
+                MailingAttachment.created_at < datetime.now(UTC) - timedelta(days=1),
+            )
+        )
         attachment = MailingAttachment(
             mailing_id=None,
             filename=filename[:255],
@@ -122,6 +129,15 @@ class MailingService:
         await self.repo.commit()
         await self.session.refresh(attachment)
         return attachment
+
+    async def delete_orphan_attachment(self, attachment_id: int) -> None:
+        attachment = await self.session.get(MailingAttachment, attachment_id)
+        if attachment is None:
+            raise MailingNotFoundError("Вложение не найдено")
+        if attachment.mailing_id is not None:
+            raise MailingConflictError("Вложение уже привязано к рассылке")
+        await self.session.delete(attachment)
+        await self.repo.commit()
 
     async def create(self, payload: MailingCreateRequest, username: str) -> Mailing:
         recipients_rows = await self._build_recipients(payload.contact_ids, payload.emails)

@@ -1,3 +1,4 @@
+from collections.abc import Sequence
 from typing import Any
 
 from sqlalchemy import func, or_, select
@@ -97,6 +98,15 @@ class CompanyRepository:
         self.session.add(company)
         await self.session.flush()
         return company
+
+    async def list_by_run_provider(self, run_id: int, provider: str) -> Sequence[Company]:
+        stmt = (
+            select(Company)
+            .join(RunCompany, RunCompany.company_id == Company.id)
+            .where(RunCompany.run_id == run_id, RunCompany.provider == provider)
+            .order_by(Company.id)
+        )
+        return list((await self.session.scalars(stmt)).all())
 
     async def run_link_exists(self, run_id: int, company_id: int) -> bool:
         result = await self.session.execute(

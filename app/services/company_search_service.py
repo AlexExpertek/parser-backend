@@ -13,8 +13,10 @@ from app.repositories.contacts import ContactRepository
 from app.repositories.logs import LogRepository
 from app.repositories.runs import RunRepository
 from app.services.checko import (
+    CheckoApiError,
     CheckoClient,
     CheckoConfigError,
+    CheckoQuotaError,
     merge_origin,
 )
 from app.services.company_providers import (
@@ -22,6 +24,7 @@ from app.services.company_providers import (
     ProviderSearchParams,
     ProviderStatus,
 )
+from app.services.company_service import CompanyService
 from app.services.contact_industries import classify_contacts
 from app.services.event_bus import EventBus, cancel_key
 from app.services.google_search import GoogleConfigError, GoogleSearchClient
@@ -161,6 +164,7 @@ class CompanySearchService:
         )
         successful_providers = 0
         last_error: str | None = None
+        checko_succeeded = False
         for provider in providers:
             if await self.is_cancelled():
                 break
@@ -186,8 +190,13 @@ class CompanySearchService:
                     break
                 if status is ProviderStatus.COMPLETED:
                     successful_providers += 1
+                    if provider == "checko":
+                        checko_succeeded = True
             if await self.is_cancelled():
                 break
+
+        if checko_succeeded and not await self.is_cancelled():
+            await self._enrich_checko_companies(checko)
 
         if await self.is_cancelled():
             await self.log(LogLevel.INFO, "Поиск компаний отменён")
@@ -200,6 +209,75 @@ class CompanySearchService:
         if self.finalize:
             await self._finish(RunStatus.COMPLETED)
         return RunStatus.COMPLETED
+
+    async def _enrich_checko_companies(self, checko: CheckoClient) -> int:
+        if not callable(getattr(checko, "get_company", None)):
+            return 0
+        limit = self.settings.checko_enrich_limit_per_run
+        if limit <= 0:
+            return 0
+        remaining_method = getattr(checko, "remaining_quota", None)
+        remaining = (
+            await remaining_method()
+            if callable(remaining_method)
+            else self.settings.checko_daily_limit
+        )
+        async with self.session_factory() as session:
+            linked = await CompanyRepository(session).list_by_run_provider(
+                self.run_id, "checko"
+            )
+        candidates = [
+            company
+            for company in linked
+            if (company.inn or company.ogrn) and not company.emails and not company.phones
+        ][: min(limit, remaining)]
+        if not candidates:
+            return 0
+        await self.log(
+            LogLevel.INFO,
+            f"Checko: загрузка контактов для {len(candidates)} компаний",
+        )
+        enriched = 0
+        for company in candidates:
+            if await self.is_cancelled():
+                break
+            try:
+                async with self.session_factory() as session:
+                    await CompanyService(session).enrich_from_checko(
+                        company.id, checko, run_id=self.run_id
+                    )
+            except (CheckoConfigError, CheckoQuotaError) as exc:
+                await self.log(LogLevel.WARNING, f"Checko: обогащение остановлено: {exc}")
+                break
+            except CheckoApiError as exc:
+                self._pages += 1
+                self._errors += 1
+                await self.add_stats(pages=1, errors=1)
+                await self.publish_progress("checko")
+                await self.log(
+                    LogLevel.WARNING,
+                    f"Checko: не удалось загрузить контакты компании #{company.id}: {exc}",
+                )
+                continue
+            except Exception as exc:
+                logger.exception("Checko enrich failed for company %s", company.id)
+                self._errors += 1
+                await self.add_stats(errors=1)
+                await self.publish_progress("checko")
+                await self.log(
+                    LogLevel.WARNING,
+                    f"Checko: ошибка обогащения компании #{company.id}: {exc}",
+                )
+                continue
+            enriched += 1
+            self._pages += 1
+            await self.add_stats(pages=1)
+            await self.publish_progress("checko")
+        await self.log(
+            LogLevel.INFO,
+            f"Checko: контакты загружены для {enriched} из {len(candidates)} компаний",
+        )
+        return enriched
 
     async def save_companies(
         self,

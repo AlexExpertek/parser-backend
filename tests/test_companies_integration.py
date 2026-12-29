@@ -5,7 +5,7 @@ import pytest
 from sqlalchemy import select
 
 from app.db.enums import LogLevel, RunStatus
-from app.db.models import Company, CrawlRun, RunCompany, RunLog
+from app.db.models import Company, Contact, CrawlRun, RunCompany, RunLog
 from app.repositories.companies import CompanyRepository
 from app.repositories.runs import RunRepository
 from app.services.checko import (
@@ -445,3 +445,86 @@ async def test_checko_client_returns_page_metadata(
     assert second.total_pages == 2
     assert second.records[0]["ИНН"] == "7700000202"
     assert [request.url.params["page"] for request in requests] == ["1", "2"]
+
+
+class FakeCheckoWithDetails(FakeChecko):
+    def __init__(self) -> None:
+        super().__init__({"23.20": [_record("7700000301", "ООО Альфа")]})
+        self.details_calls: list[str | None] = []
+
+    async def get_company(
+        self, *, inn: str | None = None, ogrn: str | None = None
+    ) -> dict[str, Any]:
+        self.details_calls.append(inn)
+        return {
+            "ИНН": inn,
+            "ОГРН": "1027700000001",
+            "НаимСокр": "ООО Альфа",
+            "НаимПолн": 'ООО "Альфа"',
+            "Статус": {"Наим": "Действующее"},
+            "ОКВЭД": {"Код": "23.20"},
+            "Регион": {"Код": "77", "Наим": "Москва"},
+            "ЮрАдрес": {"НасПункт": "Москва", "АдресРФ": "Москва"},
+            "Контакты": {
+                "ВебСайт": "alfa.example",
+                "Емэйл": ["info@alfa.example"],
+                "Тел": ["+7 (495) 111-22-33"],
+            },
+        }
+
+    async def remaining_quota(self) -> int:
+        return 10
+
+
+async def test_checko_provider_enriches_contacts_within_limit(
+    test_db: Any,
+    fake_redis: Any,
+) -> None:
+    fake_checko = FakeCheckoWithDetails()
+    settings = test_db.settings.model_copy(
+        update={"checko_enrich_limit_per_run": 5, "checko_daily_limit": 10}
+    )
+    async with test_db.session_factory() as session:
+        run_id = (
+            await RunRepository(session).create(
+                params={
+                    "providers": ["checko"],
+                    "okved_codes": ["23.20"],
+                    "keywords": [],
+                    "regions": [],
+                    "active_only": True,
+                },
+                kind="company_search",
+            )
+        ).id
+
+    service = CompanySearchService(
+        run_id=run_id,
+        session_factory=test_db.session_factory,
+        redis=fake_redis,
+        settings=settings,
+        checko_factory=lambda settings, redis: fake_checko,
+    )
+    await service.run()
+
+    assert fake_checko.details_calls == ["7700000301"]
+    async with test_db.session_factory() as session:
+        run = await session.get(CrawlRun, run_id)
+        assert run is not None
+        assert run.status == RunStatus.COMPLETED.value
+        assert run.pages_processed == 2
+        assert run.items_found == 1
+        company = await session.scalar(select(Company))
+        assert company is not None
+        assert company.emails == ["info@alfa.example"]
+        assert company.phones == ["+7 (495) 111-22-33"]
+        contacts = list((await session.scalars(select(Contact))).all())
+    assert {contact.source_type for contact in contacts} == {"checko"}
+    assert {contact.run_id for contact in contacts} == {run_id}
+    assert {contact.email for contact in contacts if contact.email} == {
+        "info@alfa.example"
+    }
+    assert {contact.phone for contact in contacts if contact.phone} == {
+        "+7 (495) 111-22-33"
+    }
+    assert len(contacts) == 2

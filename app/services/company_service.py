@@ -58,7 +58,11 @@ class CompanyService:
         )
 
     async def enrich_from_checko(
-        self, company_id: int, checko: CheckoClient
+        self,
+        company_id: int,
+        checko: CheckoClient,
+        *,
+        run_id: int | None = None,
     ) -> Company:
         company = await self.get(company_id)
         details = await checko.get_company(inn=company.inn, ogrn=company.ogrn)
@@ -97,7 +101,7 @@ class CompanyService:
         for email in parsed["emails"]:
             contact_rows.append(
                 Contact(
-                    run_id=None,
+                    run_id=run_id,
                     company_id=company.id,
                     email=email,
                     phone=None,
@@ -109,7 +113,7 @@ class CompanyService:
         for phone in parsed["phones"]:
             contact_rows.append(
                 Contact(
-                    run_id=None,
+                    run_id=run_id,
                     company_id=company.id,
                     email=None,
                     phone=phone,

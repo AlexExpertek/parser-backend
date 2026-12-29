@@ -39,6 +39,7 @@ class Settings(BaseSettings):
     checko_api_key: str | None = None
     checko_base_url: str = "https://api.checko.ru/v2"
     checko_daily_limit: int = 100
+    checko_enrich_limit_per_run: int = 20
 
     google_api_key: str | None = None
     google_cse_cx: str | None = None

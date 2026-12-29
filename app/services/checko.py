@@ -247,6 +247,9 @@ class CheckoClient:
                 f"{self.settings.checko_daily_limit} запросов. Попробуйте завтра."
             )
 
+    async def remaining_quota(self) -> int:
+        return max(0, self.settings.checko_daily_limit - await self._used_today())
+
     async def _consume_quota(self) -> None:
         if self.redis is None:
             return

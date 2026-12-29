@@ -101,6 +101,10 @@ class MailingImageResponse(BaseModel):
     url: str
 
 
+class MailingPreviewResponse(BaseModel):
+    html: str
+
+
 class MailingRecipientResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 

@@ -17,6 +17,7 @@ from app.schemas.mailing import (
     MailingImageResponse,
     MailingImageUploadRequest,
     MailingListResponse,
+    MailingPreviewResponse,
     MailingResponse,
 )
 from app.services.mailing_service import (
@@ -187,6 +188,21 @@ async def create_mailing(
             detail=f"Не удалось отправить письмо через Битрикс24: {exc}",
         ) from exc
     return MailingDetailResponse.model_validate(mailing)
+
+
+@router.get("/{mailing_id}/preview", response_model=MailingPreviewResponse)
+async def preview_mailing(
+    mailing_id: int,
+    session: AsyncSession = Depends(get_session),
+    settings: Settings = Depends(get_settings),
+    _: User = Depends(get_current_user),
+) -> MailingPreviewResponse:
+    service = MailingService(session, settings)
+    try:
+        mailing = await service.get(mailing_id)
+    except MailingNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    return MailingPreviewResponse(html=service.build_preview_html(mailing))
 
 
 @router.get("/{mailing_id}", response_model=MailingDetailResponse)

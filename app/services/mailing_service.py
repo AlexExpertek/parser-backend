@@ -512,3 +512,6 @@ class MailingService:
             body=mailing.body,
             attachments=[(item.filename, item.size) for item in mailing.attachments],
         )
+
+    def build_preview_html(self, mailing: Mailing) -> str:
+        return self._build_body_html(mailing).removesuffix("<!--")

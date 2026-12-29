@@ -2614,6 +2614,59 @@ async def test_mailings_filters_sorting_search_and_stats(
     assert invalid_sort.status_code == 422
 
 
+async def test_mailing_preview_html(api_env: ApiEnv) -> None:
+    env = api_env
+    headers = await auth_headers(env)
+    attachment = await env.client.post(
+        f"{API}/mailings/attachments",
+        headers=headers,
+        json={
+            "filename": "offer.pdf",
+            "content_type": "application/pdf",
+            "data_base64": base64.b64encode(b"%PDF-1.4 preview").decode("ascii"),
+        },
+    )
+    assert attachment.status_code == 201
+
+    created = await env.client.post(
+        f"{API}/mailings",
+        headers=headers,
+        json={
+            "title": "Превью",
+            "subject": "Заголовок <тест>",
+            "body": (
+                "<p><strong>Привет</strong></p>"
+                "<img src='https://example.ru/photo.png' alt='Фото'>"
+                "<script>alert(1)</script>"
+            ),
+            "emails": ["klavrenuk@yandex.ru"],
+            "attachment_ids": [attachment.json()["id"]],
+            "action": "draft",
+        },
+    )
+    assert created.status_code == 201, created.text
+    mailing_id = created.json()["id"]
+
+    assert (await env.client.get(f"{API}/mailings/{mailing_id}/preview")).status_code == 401
+
+    preview = await env.client.get(
+        f"{API}/mailings/{mailing_id}/preview", headers=headers
+    )
+    assert preview.status_code == 200, preview.text
+    html = preview.json()["html"]
+    assert "Ступинский Торговый Дом" in html
+    assert "Заголовок &lt;тест&gt;" in html
+    assert "<strong" in html and "Привет" in html
+    assert "https://example.ru/photo.png" in html
+    assert "max-width:100%" in html
+    assert "Вложения" in html and "offer.pdf" in html
+    assert "<script" not in html
+    assert not html.endswith("<!--")
+
+    missing = await env.client.get(f"{API}/mailings/99999/preview", headers=headers)
+    assert missing.status_code == 404
+
+
 async def test_items_sorting_by_all_fields(api_env: ApiEnv) -> None:
     env = api_env
     headers = await auth_headers(env)

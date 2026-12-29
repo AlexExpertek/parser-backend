@@ -240,9 +240,11 @@ WebSocket, экспорт, рассылки, роли, мониторинг) + f
 - XLSX: `openpyxl`, лист `items`.
 - Колонки: ID, Наименование, Артикул, E-mail, Телефон, E-mail (все), Телефоны (все), Описание, Характеристики (JSON), URL страницы, Источник (`name (key)`), Ключевые слова, Сферы (имена через запятую), Скоринг, Дата.
 - Защита от formula injection: строковые значения, начинающиеся с `=`, `+`, `-`, `@`, `\t`, `\r`, экранируются префиксом `'` в CSV и XLSX.
-- `GET /api/v1/runs/{id}/export?format=csv|xlsx` — экспорт товаров конкретной задачи (404 если задачи нет).
+- `GET /api/v1/runs/{id}/export?format=csv|xlsx` — экспорт товаров конкретной задачи (404 если задачи нет); имя файла `Задача_{id}_ДД_ММ_ГГГГ.csv|xlsx`.
 - `GET /api/v1/items/export?run_id=&source_id=&q=&industry_id=&sort_by=&sort_order=&format=csv|xlsx` — экспорт товаров по тем же фильтрам и сортировке,
-  что и `GET /items` (без фильтров — все товары); файл `items.csv`/`items.xlsx`.
+  что и `GET /items` (без фильтров — все товары); имя файла `Товары_ДД_ММ_ГГГГ.csv|xlsx`.
+- `GET /api/v1/contacts/export?...&format=csv|xlsx` — имя файла `Контакты_ДД_ММ_ГГГГ.csv|xlsx`; `GET /api/v1/mailings/export?...&format=xlsx|csv` — имя файла `Рассылки_ДД_ММ_ГГГГ.xlsx|csv`.
+- Все экспортные ответы отдают `Content-Disposition: attachment; filename="<ascii-fallback>_ДД_ММ_ГГГГ.ext"; filename*=UTF-8''<url-encoded кириллическое имя>`; дата — локальная дата сервера на момент выгрузки.
 - Экспорт генерируется на лету и не сохраняется на диск.
 
 ### 4.9. Авторизация и безопасность
@@ -313,6 +315,7 @@ WebSocket, экспорт, рассылки, роли, мониторинг) + f
 - Редактировать и удалять можно только черновики (`status=draft`); для `completed`/`failed` рассылки `PUT`/`DELETE` возвращают `409`.
 - В Битриксе каждое письмо видно как «Исходящее письмо» в таймлайне соответствующего контакта (создаётся по e-mail); фактический ящик отправки определяется настройками портала (на рабочем портале письма уходят с `marketolog@tdsm.ru`, несмотря на `MESSAGE_FROM` с `info@tdsm.ru`). Статус доставки не отслеживается: `crm.activity.add` подтверждает создание дела и отправку (`IS_MESSAGE_SENT`).
 - Список `GET /mailings` поддерживает фильтры `q` (по названию/теме), `status`, `content` (`products` | `companies` | `both`, API-совместимость; в UI фильтр убран), `created_by`, `date_from`, `date_to`, сортировку `sort_by` (`created_at`, `id`, `title`, `status`, `created_by`, `sent_count`, `recipients_count`) и `sort_order` (`asc`/`desc`), пагинацию `limit`/`offset`.
+- Экспорт рассылок: `GET /mailings/export` с теми же фильтрами/сортировкой и `format=csv|xlsx` (по умолчанию `xlsx`) выгружает все подходящие рассылки (без пагинации); колонки: ID, Название, Заголовок, Статус (русская подпись), Получателей, Отправлено, Ошибок, Автор, Создана, Завершена, Вложений; имя файла `Рассылки_ДД_ММ_ГГГГ.xlsx` / `.csv`.
 - Список в UI показывает колонки ID, Рассылка (название + заголовок), Статус («Черновик» / «Отправлено» / «Ошибка»), Получатели (`sent/recipients`), Автор, Создана (без фильтра/колонки «Контент»); карточка `/mailings/:id` показывает заголовок (subject), счётчики получателей и ошибок, текст письма, вложения, получателей и логи (блоки товаров/компаний в UI убраны; старые снимки API сохраняет).
 
 ### 4.13. Роли и доступ
@@ -503,8 +506,8 @@ Application: AuthService, RunService, PipelineService, EventBus, ExportService
 | POST | `/industries` | Создать сферу/подкатегорию (`{name, parent_id?, description?, keywords?}`); 201; 404/409/422 |
 | PUT | `/industries/{id}` | Изменить сферу (название, родитель, описание, `keywords`); проверка циклов и дублей; 200/404/409/422; при смене `keywords`/`parent_id` запускается пересчёт товаров |
 | DELETE | `/industries/{id}` | Удалить лист; связи с товарами удаляются каскадно; 204/404/409 (есть подкатегории) |
-| GET | `/runs/{id}/export?format=csv\|xlsx` | Файл с `Content-Disposition: attachment`; 404 если запуска нет |
-| GET | `/items/export?run_id&source_id&q&industry_id&sort_by&sort_order&format=csv\|xlsx` | Файл экспорта товаров по фильтрам и текущей сортировке (`items.csv`/`items.xlsx`); без `sort_by` — порядок `id asc` |
+| GET | `/runs/{id}/export?format=csv\|xlsx` | Файл с `Content-Disposition: attachment` (`Задача_{id}_ДД_ММ_ГГГГ.csv\|xlsx`); 404 если запуска нет |
+| GET | `/items/export?run_id&source_id&q&industry_id&sort_by&sort_order&format=csv\|xlsx` | Файл экспорта товаров по фильтрам и текущей сортировке (`Товары_ДД_ММ_ГГГГ.csv\|xlsx`); без `sort_by` — порядок `id asc` |
 | GET | `/search-settings` | Активная версия глобального словаря + метаданные |
 | PUT | `/search-settings` | `{config, comment?}` → валидация и новая активная версия словаря |
 | GET | `/search-settings/history?limit&offset` | `{items: SearchSettingsResponse[], total}` — все версии (limit 1–200) |
@@ -512,7 +515,8 @@ Application: AuthService, RunService, PipelineService, EventBus, ExportService
 | POST | `/search-settings/preview` | `{name, description, characteristics, config?}` → `{keywords, score, matched}` без сохранения (config — для проверки несохранённых настроек) |
 | GET | `/monitoring/overview` | Сводка мониторинга: `generated_at`, `system`, `active_tasks`, `stats_24h`, `stats_7d`, `recent_errors`, `volumes`, `sources` (см. 4.14) |
 | GET | `/contacts?run_id&company_id&q&source_type&email_only&industry_id&limit&offset` | Список контактов с фильтрами (`q` — e-mail/домен/компания/контекст/URL, `email_only` — только с e-mail, `industry_id` — сфера с подкатегориями); `{items, total, limit, offset}`, элементы с `company_name` и `industries` |
-| GET | `/contacts/export?run_id&company_id&q&source_type&email_only&industry_id&format=csv\|xlsx` | Файл экспорта контактов (`contacts.csv`/`contacts.xlsx`) |
+| GET | `/contacts/export?run_id&company_id&q&source_type&email_only&industry_id&format=csv\|xlsx` | Файл экспорта контактов (`Контакты_ДД_ММ_ГГГГ.csv\|xlsx`) |
+| GET | `/mailings/export?q&status&content&created_by&date_from&date_to&sort_by&sort_order&format=csv\|xlsx` | Файл экспорта рассылок по фильтрам/сортировке (`Рассылки_ДД_ММ_ГГГГ.xlsx` по умолчанию, или `.csv`) |
 | POST | `/mailings/attachments` | Загрузить вложение: `{filename, content_type?, data_base64}` (base64/data-URL, до 10 МБ); 201 `{id, filename, content_type, size, created_at}`; 422 при некорректном/пустом файле |
 | DELETE | `/mailings/attachments/{attachment_id}` | Удалить непривязанное к рассылке вложение; 204; 404 если нет; 409 если уже привязано |
 | POST | `/mailings/images` | Загрузить изображение для письма: `{filename, content_type?, data_base64}` (base64/data-URL, до 5 МБ, PNG/JPEG/GIF/WEBP по сигнатуре); 201 `{id, url}` с абсолютным публичным URL отдачи; 422 при некорректном/пустом файле или неподдерживаемом формате |
@@ -772,7 +776,7 @@ uv run playwright install chromium   # один раз, при необходи�
 
 ### Запуск проверок
 
-- `uv run pytest -q` — требует PostgreSQL из `.env` для интеграционных тестов (всего 92 теста); unit-тесты можно запустить отдельно `uv run pytest -q -m "not integration"`;
+- `uv run pytest -q` — требует PostgreSQL из `.env` для интеграционных тестов (всего 93 теста); unit-тесты можно запустить отдельно `uv run pytest -q -m "not integration"`;
 - `uv run ruff check .`;
 - `uv run mypy app` (strict-ish настройки, `ignore_missing_imports=true`).
 
@@ -834,7 +838,7 @@ E2E-тесты в браузере и CI пока вне текущего эта
 - Реализованы рассылки: черновики и реальная отправка через Битрикс24 (`crm.activity.add`, webhook со scope `crm` в `BITRIX24_WEBHOOK_URL`); получатели — найденные контакты (`contact_ids`) и/или адреса `emails` (в UI по умолчанию отмечен `klavrenuk@yandex.ru`), отправитель в `MESSAGE_FROM` — `info@tdsm.ru` (фактически письма уходят с ящика портала — на рабочем портале `marketolog@tdsm.ru`); форма рассылки без блоков товаров/компаний (API-снимки сохранены; старые черновики не теряют `item_ids`/`company_ids` при сохранении), с HTML-редактором текста (TipTap: форматирование, списки, ссылки с проверкой схемы, изображения по URL/загрузкой PNG/JPG/GIF/WEBP до 5 МБ) и вложениями (drag&drop, файлы/презентации до 10 МБ, до 10 файлов; в Битрикс уходят через `FILES`), HTML-шаблон письма в корпоративных цветах (`#142632`/`#007B95`/`#F2F5F6`), фильтры/сортировки, страница карточки без блоков товаров/компаний; удаление и редактирование только черновиков; частичная ошибка → `completed` с `error_count > 0`, полная → `failed`/`502`. Живые тесты: письма с вложениями и корпоративным шаблоном отправлены, `DESCRIPTION_TYPE=3`, `IS_MESSAGE_SENT: true`; загрузка/публичная отдача изображения проверена (`200 image/png`). Для локальных картинок в письме нужен публичный `PUBLIC_BASE_URL` — ссылки `localhost` у получателя не открываются.
 - Добавлены роли `admin` и `superadmin` (`superadmin/0757` создаётся при старте), refresh-JWT в HttpOnly-cookie по галочке «Сохранить вход», `/auth/refresh` и `/auth/logout`.
 - В карточке задачи суперадмин видит вкладку «Логи» (история + live WebSocket); обычный `admin` логов на UI не видит. Добавлена страница «Мониторинг» (`/monitoring`, внизу меню, только `superadmin`, без автообновления) и endpoint `/monitoring/overview`.
-- Автотесты backend: **92 теста** (unit + интеграционные: API на тестовой схеме PostgreSQL, Pipeline на локальном HTTP-стенде, компании/Checko/каталоги/Google, сферы, контакты, рассылки/Битрикс24/вложения/изображения/шаблон письма/превью, сортировка товаров, экспорт, конкурентные операции); запуск проверок — по явной просьбе.
+- Автотесты backend: **93 теста** (unit + интеграционные: API на тестовой схеме PostgreSQL, Pipeline на локальном HTTP-стенде, компании/Checko/каталоги/Google, сферы, контакты, рассылки/Битрикс24/вложения/изображения/шаблон письма/превью/экспорт XLSX, сортировка товаров, экспорт, конкурентные операции); запуск проверок — по явной просьбе.
 
 ---
 

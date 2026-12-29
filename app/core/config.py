@@ -11,6 +11,7 @@ class Settings(BaseSettings):
     app_name: str = "Parser Backend"
     environment: str = "development"
     api_prefix: str = "/api/v1"
+    public_base_url: str | None = None
     cors_origins: list[str] = ["http://localhost:5173"]
 
     database_url: str = "postgresql+asyncpg://parser:1@127.0.0.1:5433/parser"

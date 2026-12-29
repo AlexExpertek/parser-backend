@@ -4,10 +4,16 @@ from html import escape
 from bs4 import BeautifulSoup
 
 BRAND_NAME = "Ступинский Торговый Дом"
-_PRIMARY = "#2563eb"
-_INK = "#0f172a"
-_TEXT = "#1f2937"
-_MUTED = "#8a98ad"
+_DARK = "#142632"
+_ACCENT = "#007b95"
+_ACCENT_LIGHT = "#64bcd8"
+_SOFT = "#bbd3e3"
+_BG = "#f2f5f6"
+_SURFACE = "#f5f7f8"
+_INK = "#22313c"
+_TEXT = "#465966"
+_MUTED = "#5b6c78"
+_BORDER = "#d4dfe4"
 
 _TAG_RE = re.compile(r"<[a-zA-Z][^>]*>")
 
@@ -19,7 +25,7 @@ _CONTENT_STYLES = {
     "i": "font-style:italic;",
     "u": "text-decoration:underline;",
     "s": "text-decoration:line-through;",
-    "a": f"color:{_PRIMARY};text-decoration:underline;",
+    "a": f"color:{_ACCENT};text-decoration:underline;",
     "ul": "margin:0 0 14px;padding-left:22px;",
     "ol": "margin:0 0 14px;padding-left:22px;",
     "li": f"margin:0 0 6px;font-size:15px;line-height:1.6;color:{_TEXT};",
@@ -27,17 +33,17 @@ _CONTENT_STYLES = {
     "h2": f"margin:20px 0 10px;font-size:19px;line-height:1.35;color:{_INK};font-weight:bold;",
     "h3": f"margin:18px 0 8px;font-size:16px;line-height:1.4;color:{_INK};font-weight:bold;",
     "blockquote": (
-        "margin:0 0 14px;padding:10px 16px;border-left:3px solid #93c5fd;"
-        "background-color:#f7f9fc;color:#334155;"
+        f"margin:0 0 14px;padding:10px 16px;border-left:3px solid {_ACCENT_LIGHT};"
+        f"background-color:{_SURFACE};color:{_TEXT};"
     ),
-    "hr": "margin:20px 0;border:0;border-top:1px solid #e3e9f2;",
+    "hr": f"margin:20px 0;border:0;border-top:1px solid {_BORDER};",
     "img": "display:block;max-width:100%;height:auto;border-radius:8px;",
     "code": (
-        "font-family:Consolas,Menlo,monospace;font-size:13px;background-color:#f3f5fa;"
+        f"font-family:Consolas,Menlo,monospace;font-size:13px;background-color:{_BG};"
         "padding:2px 4px;border-radius:4px;"
     ),
     "pre": (
-        "margin:0 0 14px;padding:12px 16px;background-color:#f3f5fa;border-radius:8px;"
+        f"margin:0 0 14px;padding:12px 16px;background-color:{_BG};border-radius:8px;"
         "font-family:Consolas,Menlo,monospace;font-size:13px;white-space:pre-wrap;"
     ),
 }
@@ -80,12 +86,12 @@ def _attachments_html(attachments: list[tuple[str, int]]) -> str:
     rows: list[str] = []
     for filename, size in attachments:
         rows.append(
-            '<tr>'
-            '<td style="padding:7px 0;font-size:14px;line-height:1.4;color:#0f172a;">'
-            f'<span style="color:{_PRIMARY};">&#128206;</span>&nbsp; '
+            "<tr>"
+            f'<td style="padding:7px 0;font-size:14px;line-height:1.4;color:{_INK};">'
+            f'<span style="color:{_ACCENT};">&#128206;</span>&nbsp; '
             f"{escape(filename)}"
             "</td>"
-            '<td align="right" style="padding:7px 0 7px 12px;font-size:12px;color:#8a98ad;'
+            f'<td align="right" style="padding:7px 0 7px 12px;font-size:12px;color:{_MUTED};'
             'white-space:nowrap;">'
             f"{escape(_format_size(size))}"
             "</td>"
@@ -93,10 +99,10 @@ def _attachments_html(attachments: list[tuple[str, int]]) -> str:
         )
     return (
         '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" '
-        'style="margin-top:24px;background-color:#f7f9fc;border:1px solid #e3e9f2;'
+        f'style="margin-top:24px;background-color:{_SURFACE};border:1px solid {_BORDER};'
         'border-radius:12px;">'
-        '<tr><td style="padding:14px 18px 4px;font-size:11px;font-weight:bold;color:#5b6b82;'
-        'letter-spacing:0.8px;text-transform:uppercase;">Вложения</td></tr>'
+        '<tr><td style="padding:14px 18px 4px;font-size:11px;font-weight:bold;'
+        f'color:{_ACCENT};letter-spacing:0.8px;text-transform:uppercase;">Вложения</td></tr>'
         '<tr><td style="padding:2px 18px 10px;">'
         '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0">'
         + "".join(rows)
@@ -121,26 +127,28 @@ def render_email_html(
     )
     return (
         '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" '
-        f'style="background-color:#f3f5fa;font-family:Arial,Helvetica,sans-serif;color:{_INK};">'
+        f'style="background-color:{_BG};font-family:Arial,Helvetica,sans-serif;color:{_INK};">'
         '<tr><td align="center" style="padding:28px 12px;">'
         '<table role="presentation" width="640" cellpadding="0" cellspacing="0" border="0" '
-        'style="width:100%;max-width:640px;background-color:#ffffff;border:1px solid #e3e9f2;'
-        'border-radius:16px;border-collapse:separate;">'
-        "<tr><td style=\"background-color:#0c1830;padding:22px 32px;border-bottom:4px solid "
-        f"{_PRIMARY};border-radius:16px 16px 0 0;\">"
+        f'style="width:100%;max-width:640px;background-color:#ffffff;border:1px solid {_BORDER};'
+        'border-radius:12px;border-collapse:separate;">'
+        '<tr><td style="background-color:'
+        f"{_DARK};padding:24px 32px;border-bottom:4px solid {_ACCENT};"
+        'border-radius:12px 12px 0 0;">'
         '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0">'
         "<tr>"
-        '<td style="font-size:19px;font-weight:bold;color:#ffffff;letter-spacing:0.2px;">'
+        '<td style="font-size:20px;font-weight:bold;color:#ffffff;letter-spacing:0.3px;">'
         f"{escape(BRAND_NAME)}</td>"
-        '<td align="right" style="font-size:11px;color:#8fa6c8;letter-spacing:1px;'
+        f'<td align="right" style="font-size:10.5px;color:{_SOFT};letter-spacing:1.2px;'
         'text-transform:uppercase;white-space:nowrap;">Официальное письмо</td>'
         "</tr></table></td></tr>"
         '<tr><td style="padding:32px 32px 30px;">'
         f"{title_html}{content}{attachments_block}"
         "</td></tr>"
-        '<tr><td style="padding:16px 32px;background-color:#f7f9fc;border-top:1px solid #e3e9f2;'
-        'border-radius:0 0 16px 16px;font-size:12px;line-height:1.5;color:#5b6b82;">'
-        f"Письмо от {escape(BRAND_NAME)}"
+        '<tr><td style="padding:16px 32px;background-color:'
+        f'{_SURFACE};border-top:1px solid {_BORDER};'
+        f'border-radius:0 0 12px 12px;font-size:12px;line-height:1.5;color:{_MUTED};">'
+        f"Письмо от компании «{escape(BRAND_NAME)}»"
         "</td></tr>"
         "</table>"
         "</td></tr></table>"

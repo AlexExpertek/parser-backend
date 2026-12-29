@@ -1,7 +1,7 @@
 from datetime import date
 from typing import Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_current_user
@@ -14,6 +14,8 @@ from app.schemas.mailing import (
     MailingAttachmentUploadRequest,
     MailingCreateRequest,
     MailingDetailResponse,
+    MailingImageResponse,
+    MailingImageUploadRequest,
     MailingListResponse,
     MailingResponse,
 )
@@ -26,6 +28,12 @@ from app.services.mailing_service import (
 )
 
 router = APIRouter(prefix="/mailings", tags=["mailings"])
+
+
+def _image_url(request: Request, settings: Settings, token: str) -> str:
+    base = (settings.public_base_url or str(request.base_url)).rstrip("/")
+    prefix = settings.api_prefix.strip("/")
+    return f"{base}/{prefix}/mailings/images/{token}"
 
 
 @router.get("/recipients", response_model=list[BitrixRecipientResponse])
@@ -72,6 +80,47 @@ async def delete_mailing_attachment(
     except MailingConflictError as exc:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
     return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+@router.post(
+    "/images",
+    response_model=MailingImageResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+async def upload_mailing_image(
+    payload: MailingImageUploadRequest,
+    request: Request,
+    session: AsyncSession = Depends(get_session),
+    settings: Settings = Depends(get_settings),
+    _: User = Depends(get_current_user),
+) -> MailingImageResponse:
+    try:
+        image = await MailingService(session, settings).upload_image(payload)
+    except MailingValidationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)
+        ) from exc
+    return MailingImageResponse(id=image.id, url=_image_url(request, settings, image.token))
+
+
+@router.get("/images/{token}")
+async def get_mailing_image(
+    token: str,
+    session: AsyncSession = Depends(get_session),
+) -> Response:
+    image = await MailingService(session).get_image(token)
+    if image is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Изображение не найдено"
+        )
+    return Response(
+        content=image.data,
+        media_type=image.content_type,
+        headers={
+            "Cache-Control": "public, max-age=31536000, immutable",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
 
 
 @router.get("", response_model=MailingListResponse)

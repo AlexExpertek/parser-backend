@@ -1,3 +1,4 @@
+import base64
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from typing import Any
@@ -1530,6 +1531,59 @@ async def test_mailing_attachments_upload_and_send(
         headers=headers,
     )
     assert delete_attached.status_code == 409
+
+
+async def test_mailing_image_upload_and_public_serve(api_env: ApiEnv) -> None:
+    env = api_env
+    headers = await auth_headers(env)
+    png_bytes = base64.b64decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/p9sAAAAASUVORK5CYII="
+    )
+    png_base64 = base64.b64encode(png_bytes).decode("ascii")
+
+    assert (
+        await env.client.post(
+            f"{API}/mailings/images",
+            json={"filename": "photo.png", "data_base64": png_base64},
+        )
+    ).status_code == 401
+
+    uploaded = await env.client.post(
+        f"{API}/mailings/images",
+        headers=headers,
+        json={
+            "filename": "photo.png",
+            "content_type": "image/png",
+            "data_base64": png_base64,
+        },
+    )
+    assert uploaded.status_code == 201, uploaded.text
+    uploaded_body = uploaded.json()
+    image_url = uploaded_body["url"]
+    assert "/api/v1/mailings/images/" in image_url
+    token = image_url.rsplit("/", 1)[-1]
+
+    served = await env.client.get(f"{API}/mailings/images/{token}")
+    assert served.status_code == 200
+    assert served.content == png_bytes
+    assert served.headers["content-type"] == "image/png"
+    assert served.headers["x-content-type-options"] == "nosniff"
+    assert "immutable" in served.headers["cache-control"]
+
+    missing = await env.client.get(f"{API}/mailings/images/unknown-token")
+    assert missing.status_code == 404
+
+    invalid = await env.client.post(
+        f"{API}/mailings/images",
+        headers=headers,
+        json={
+            "filename": "notes.txt",
+            "content_type": "image/png",
+            "data_base64": base64.b64encode(b"not an image").decode("ascii"),
+        },
+    )
+    assert invalid.status_code == 422
+    assert "Формат изображения" in invalid.json()["detail"]
 
 
 async def test_contacts_industry_classification_filter_and_export(api_env: ApiEnv) -> None:

@@ -25,6 +25,10 @@ def test_render_email_html_wraps_subject_body_and_attachments() -> None:
     assert html.startswith('<table role="presentation"')
     assert "max-width:640px" in html
     assert html.endswith("<!--")
+    assert "#142632" in html
+    assert "#007b95" in html
+    assert "#f2f5f6" in html
+    assert "Письмо от компании «Ступинский Торговый Дом»" in html
 
 
 def test_render_email_html_escapes_plain_text() -> None:
@@ -45,3 +49,16 @@ def test_render_email_html_without_body_keeps_subject() -> None:
 
     assert "Только тема" in html
     assert "Ступинский Торговый Дом" in html
+
+
+def test_render_email_html_styles_images() -> None:
+    html = render_email_html(
+        subject="Фото",
+        body='<p>Текст</p><img src="https://example.ru/photo.png" alt="Фото">',
+        attachments=[],
+    )
+
+    assert '<img' in html
+    assert 'src="https://example.ru/photo.png"' in html
+    assert 'alt="Фото"' in html
+    assert "max-width:100%;height:auto" in html

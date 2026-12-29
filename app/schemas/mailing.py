@@ -88,6 +88,19 @@ class MailingAttachmentResponse(BaseModel):
     created_at: datetime
 
 
+class MailingImageUploadRequest(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+
+    filename: str = Field(min_length=1, max_length=255)
+    content_type: str | None = Field(default=None, max_length=150)
+    data_base64: str = Field(min_length=1)
+
+
+class MailingImageResponse(BaseModel):
+    id: int
+    url: str
+
+
 class MailingRecipientResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 

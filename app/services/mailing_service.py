@@ -1,9 +1,10 @@
 import base64
 import binascii
+import secrets
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import delete
+from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import Settings, get_settings
@@ -13,13 +14,18 @@ from app.db.models import (
     Mailing,
     MailingAttachment,
     MailingCompany,
+    MailingImage,
     MailingItem,
     MailingLog,
     MailingRecipient,
 )
 from app.repositories.contacts import ContactRepository
 from app.repositories.mailings import MailingsRepository
-from app.schemas.mailing import MailingAttachmentUploadRequest, MailingCreateRequest
+from app.schemas.mailing import (
+    MailingAttachmentUploadRequest,
+    MailingCreateRequest,
+    MailingImageUploadRequest,
+)
 from app.services.bitrix24 import (
     BITRIX_FROM_EMAIL,
     BITRIX_TO_EMAIL,
@@ -32,6 +38,30 @@ from app.services.email_template import render_email_html
 
 MAX_ATTACHMENT_SIZE = 10 * 1024 * 1024
 MAX_ATTACHMENTS = 10
+MAX_IMAGE_SIZE = 5 * 1024 * 1024
+
+
+def _decode_base64_file(data_base64: str) -> bytes:
+    data_text = data_base64.strip()
+    if data_text.startswith("data:") and "," in data_text:
+        data_text = data_text.split(",", 1)[1]
+    data_text = "".join(data_text.split())
+    try:
+        return base64.b64decode(data_text, validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise MailingValidationError("Некорректные данные файла") from exc
+
+
+def _detect_image_content_type(data: bytes) -> str | None:
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if data.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if data.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif"
+    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
+    return None
 
 
 class MailingNotFoundError(LookupError):
@@ -99,14 +129,7 @@ class MailingService:
         filename = payload.filename.replace("\\", "/").split("/")[-1].strip()
         if not filename:
             raise MailingValidationError("Некорректное имя файла")
-        data_text = payload.data_base64.strip()
-        if data_text.startswith("data:") and "," in data_text:
-            data_text = data_text.split(",", 1)[1]
-        data_text = "".join(data_text.split())
-        try:
-            data = base64.b64decode(data_text, validate=True)
-        except (binascii.Error, ValueError) as exc:
-            raise MailingValidationError("Некорректные данные файла") from exc
+        data = _decode_base64_file(payload.data_base64)
         if not data:
             raise MailingValidationError("Файл пустой")
         if len(data) > MAX_ATTACHMENT_SIZE:
@@ -129,6 +152,38 @@ class MailingService:
         await self.repo.commit()
         await self.session.refresh(attachment)
         return attachment
+
+    async def upload_image(self, payload: MailingImageUploadRequest) -> MailingImage:
+        filename = payload.filename.replace("\\", "/").split("/")[-1].strip()
+        if not filename:
+            raise MailingValidationError("Некорректное имя файла")
+        data = _decode_base64_file(payload.data_base64)
+        if not data:
+            raise MailingValidationError("Файл пустой")
+        if len(data) > MAX_IMAGE_SIZE:
+            raise MailingValidationError("Размер изображения превышает 5 МБ")
+        content_type = _detect_image_content_type(data)
+        if content_type is None:
+            raise MailingValidationError(
+                "Формат изображения не поддерживается (PNG, JPG, GIF, WEBP)"
+            )
+        image = MailingImage(
+            token=secrets.token_urlsafe(24),
+            filename=filename[:255],
+            content_type=content_type,
+            size=len(data),
+            data=data,
+        )
+        self.session.add(image)
+        await self.repo.commit()
+        await self.session.refresh(image)
+        return image
+
+    async def get_image(self, token: str) -> MailingImage | None:
+        result = await self.session.execute(
+            select(MailingImage).where(MailingImage.token == token)
+        )
+        return result.scalar_one_or_none()
 
     async def delete_orphan_attachment(self, attachment_id: int) -> None:
         attachment = await self.session.get(MailingAttachment, attachment_id)

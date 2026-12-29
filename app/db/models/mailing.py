@@ -161,6 +161,20 @@ class MailingAttachment(Base):
     mailing: Mapped["Mailing | None"] = relationship(back_populates="attachments")
 
 
+class MailingImage(Base):
+    __tablename__ = "mailing_images"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    token: Mapped[str] = mapped_column(String(64), unique=True, index=True, nullable=False)
+    filename: Mapped[str] = mapped_column(String(255), nullable=False)
+    content_type: Mapped[str] = mapped_column(String(50), nullable=False)
+    size: Mapped[int] = mapped_column(Integer, nullable=False)
+    data: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, nullable=False
+    )
+
+
 class MailingLog(Base):
     __tablename__ = "mailing_logs"
 

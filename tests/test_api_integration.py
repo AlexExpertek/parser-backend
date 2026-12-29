@@ -2751,3 +2751,28 @@ async def test_items_sorting_by_all_fields(api_env: ApiEnv) -> None:
         f"{API}/items", headers=headers, params={"sort_by": "password"}
     )
     assert invalid_sort.status_code == 422
+
+    exported = await env.client.get(
+        f"{API}/items/export",
+        headers=headers,
+        params={
+            "run_id": run_id,
+            "format": "csv",
+            "sort_by": "name",
+            "sort_order": "asc",
+        },
+    )
+    assert exported.status_code == 200
+    lines = exported.content.decode("utf-8-sig").splitlines()
+    assert [line.split(",", 1)[0] for line in lines[1:]] == [
+        str(id_b),
+        str(id_a),
+        str(id_c),
+    ]
+
+    invalid_export_sort = await env.client.get(
+        f"{API}/items/export",
+        headers=headers,
+        params={"sort_by": "password"},
+    )
+    assert invalid_export_sort.status_code == 422

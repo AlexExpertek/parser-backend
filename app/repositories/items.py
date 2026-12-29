@@ -131,6 +131,8 @@ class ItemRepository:
         source_id: int | None = None,
         q: str | None = None,
         industry_id: int | None = None,
+        sort_by: str | None = None,
+        sort_order: str = "desc",
     ) -> list[tuple[Item, str, str]]:
         conditions = await self._filter_conditions(
             run_id=run_id,
@@ -142,7 +144,10 @@ class ItemRepository:
             select(Item, Source.key, Source.name)
             .join(Source, Item.source_id == Source.id)
             .where(*conditions)
-            .order_by(Item.id)
         )
+        if sort_by is None:
+            stmt = stmt.order_by(Item.id)
+        else:
+            stmt = stmt.order_by(*self._order_by(sort_by, sort_order))
         result = await self.session.execute(stmt)
         return [(row[0], row[1], row[2]) for row in result.all()]

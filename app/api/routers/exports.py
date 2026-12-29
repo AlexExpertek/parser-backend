@@ -1,3 +1,5 @@
+from typing import Literal
+
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -5,6 +7,7 @@ from app.api.deps import get_current_user
 from app.db.models import User
 from app.db.session import get_session
 from app.repositories.runs import RunRepository
+from app.schemas.item import ItemSortField
 from app.services.export_service import ExportService
 
 router = APIRouter(tags=["exports"])
@@ -16,6 +19,8 @@ async def export_items(
     source_id: int | None = Query(None),
     q: str | None = Query(None),
     industry_id: int | None = Query(None),
+    sort_by: ItemSortField | None = Query(None),
+    sort_order: Literal["asc", "desc"] = Query("desc"),
     format: str = Query("csv", pattern="^(csv|xlsx)$"),
     session: AsyncSession = Depends(get_session),
     _: User = Depends(get_current_user),
@@ -26,6 +31,8 @@ async def export_items(
         source_id=source_id,
         q=q,
         industry_id=industry_id,
+        sort_by=sort_by,
+        sort_order=sort_order,
     )
     return Response(
         content=payload,

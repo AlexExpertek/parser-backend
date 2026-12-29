@@ -4,7 +4,7 @@ import secrets
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import delete, select
+from sqlalchemy import delete, exists, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import Settings, get_settings
@@ -167,6 +167,12 @@ class MailingService:
             raise MailingValidationError(
                 "Формат изображения не поддерживается (PNG, JPG, GIF, WEBP)"
             )
+        await self.session.execute(
+            delete(MailingImage).where(
+                MailingImage.created_at < datetime.now(UTC) - timedelta(days=1),
+                ~exists().where(func.strpos(Mailing.body, MailingImage.token) > 0),
+            )
+        )
         image = MailingImage(
             token=secrets.token_urlsafe(24),
             filename=filename[:255],

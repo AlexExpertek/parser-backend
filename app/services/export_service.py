@@ -67,12 +67,16 @@ class ExportService:
         source_id: int | None = None,
         q: str | None = None,
         industry_id: int | None = None,
+        sort_by: str | None = None,
+        sort_order: str = "desc",
     ) -> list[list[object]]:
         rows = await self.items.export_rows(
             run_id=run_id,
             source_id=source_id,
             q=q,
             industry_id=industry_id,
+            sort_by=sort_by,
+            sort_order=sort_order,
         )
         result: list[list[object]] = []
         for item, source_key, source_name in rows:
@@ -146,12 +150,16 @@ class ExportService:
         source_id: int | None = None,
         q: str | None = None,
         industry_id: int | None = None,
+        sort_by: str | None = None,
+        sort_order: str = "desc",
     ) -> tuple[bytes, str, str]:
         rows = await self._rows(
             run_id=run_id,
             source_id=source_id,
             q=q,
             industry_id=industry_id,
+            sort_by=sort_by,
+            sort_order=sort_order,
         )
         return self._serialize(rows, file_format, "items")
 

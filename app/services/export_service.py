@@ -1,11 +1,14 @@
 import csv
 import io
 import json
+from datetime import date
+from urllib.parse import quote
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.repositories.contacts import ContactRepository
 from app.repositories.items import ItemRepository
+from app.repositories.mailings import MailingsRepository
 
 _FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
 
@@ -29,11 +32,44 @@ CONTACT_EXPORT_COLUMNS = [
     "Дата",
 ]
 
+MAILING_EXPORT_COLUMNS = [
+    "ID",
+    "Название",
+    "Заголовок",
+    "Статус",
+    "Получателей",
+    "Отправлено",
+    "Ошибок",
+    "Автор",
+    "Создана",
+    "Завершена",
+    "Вложений",
+]
+
+MAILING_STATUS_LABELS = {
+    "draft": "Черновик",
+    "queued": "В очереди",
+    "running": "Отправляется",
+    "completed": "Отправлено",
+    "failed": "Ошибка",
+    "cancelled": "Отменена",
+}
+
 
 def sanitize_export_cell(value: object) -> object:
     if isinstance(value, str) and value.startswith(_FORMULA_PREFIXES):
         return "'" + value
     return value
+
+
+def export_date_suffix() -> str:
+    return date.today().strftime("%d_%m_%Y")
+
+
+def export_content_disposition(filename: str, ascii_prefix: str) -> str:
+    extension = filename.rsplit(".", 1)[-1] if "." in filename else "bin"
+    fallback = f"{ascii_prefix}_{export_date_suffix()}.{extension}"
+    return f"attachment; filename=\"{fallback}\"; filename*=UTF-8''{quote(filename)}"
 
 
 EXPORT_COLUMNS = [
@@ -59,6 +95,7 @@ class ExportService:
     def __init__(self, session: AsyncSession) -> None:
         self.items = ItemRepository(session)
         self.contacts = ContactRepository(session)
+        self.mailings = MailingsRepository(session)
 
     async def _rows(
         self,
@@ -140,7 +177,9 @@ class ExportService:
 
     async def build(self, run_id: int, file_format: str) -> tuple[bytes, str, str]:
         rows = await self._rows(run_id=run_id)
-        return self._serialize(rows, file_format, f"run_{run_id}")
+        return self._serialize(
+            rows, file_format, f"Задача_{run_id}_{export_date_suffix()}"
+        )
 
     async def build_items(
         self,
@@ -161,7 +200,9 @@ class ExportService:
             sort_by=sort_by,
             sort_order=sort_order,
         )
-        return self._serialize(rows, file_format, "items")
+        return self._serialize(
+            rows, file_format, f"Товары_{export_date_suffix()}"
+        )
 
     async def build_contacts(
         self,
@@ -206,7 +247,56 @@ class ExportService:
         return self._serialize(
             rows,
             file_format,
-            "contacts",
+            f"Контакты_{export_date_suffix()}",
             columns=CONTACT_EXPORT_COLUMNS,
             sheet_title="contacts",
+        )
+
+    async def build_mailings(
+        self,
+        file_format: str,
+        *,
+        q: str | None = None,
+        status: str | None = None,
+        content: str | None = None,
+        created_by: str | None = None,
+        date_from: date | None = None,
+        date_to: date | None = None,
+        sort_by: str = "created_at",
+        sort_order: str = "desc",
+    ) -> tuple[bytes, str, str]:
+        mailings, _ = await self.mailings.list_mailings(
+            limit=None,
+            q=q,
+            status=status,
+            content=content,
+            created_by=created_by,
+            date_from=date_from,
+            date_to=date_to,
+            sort_by=sort_by,
+            sort_order=sort_order,
+        )
+        rows: list[list[object]] = []
+        for mailing in mailings:
+            rows.append(
+                [
+                    mailing.id,
+                    mailing.title,
+                    mailing.subject,
+                    MAILING_STATUS_LABELS.get(mailing.status, mailing.status),
+                    mailing.recipients_count,
+                    mailing.sent_count,
+                    mailing.error_count,
+                    mailing.created_by or "",
+                    mailing.created_at.isoformat() if mailing.created_at else "",
+                    mailing.finished_at.isoformat() if mailing.finished_at else "",
+                    len(mailing.attachments),
+                ]
+            )
+        return self._serialize(
+            rows,
+            file_format,
+            f"Рассылки_{export_date_suffix()}",
+            columns=MAILING_EXPORT_COLUMNS,
+            sheet_title="mailings",
         )

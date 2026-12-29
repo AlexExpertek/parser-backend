@@ -8,7 +8,7 @@ from app.db.models import User
 from app.db.session import get_session
 from app.repositories.runs import RunRepository
 from app.schemas.item import ItemSortField
-from app.services.export_service import ExportService
+from app.services.export_service import ExportService, export_content_disposition
 
 router = APIRouter(tags=["exports"])
 
@@ -37,7 +37,7 @@ async def export_items(
     return Response(
         content=payload,
         media_type=media_type,
-        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        headers={"Content-Disposition": export_content_disposition(filename, "products")},
     )
 
 
@@ -65,7 +65,7 @@ async def export_contacts(
     return Response(
         content=payload,
         media_type=media_type,
-        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        headers={"Content-Disposition": export_content_disposition(filename, "contacts")},
     )
 
 
@@ -82,5 +82,9 @@ async def export_run(
     return Response(
         content=payload,
         media_type=media_type,
-        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        headers={
+            "Content-Disposition": export_content_disposition(
+                filename, f"run_{run_id}"
+            )
+        },
     )

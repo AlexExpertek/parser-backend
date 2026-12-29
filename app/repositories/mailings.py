@@ -32,7 +32,7 @@ class MailingsRepository:
     async def list_mailings(
         self,
         *,
-        limit: int = 20,
+        limit: int | None = 20,
         offset: int = 0,
         q: str | None = None,
         status: str | None = None,
@@ -87,9 +87,9 @@ class MailingsRepository:
                 selectinload(Mailing.attachments),
             )
             .order_by(ordering, tie_breaker)
-            .offset(offset)
-            .limit(limit)
         )
+        if limit is not None:
+            stmt = stmt.offset(offset).limit(limit)
         rows = list((await self.session.scalars(stmt)).all())
         return rows, total
 

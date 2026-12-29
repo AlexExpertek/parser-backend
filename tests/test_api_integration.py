@@ -1,8 +1,9 @@
 import base64
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from typing import Any
+from urllib.parse import quote
 
 import httpx
 import pytest
@@ -1312,7 +1313,10 @@ async def test_contacts_list_filters_and_export(api_env: ApiEnv) -> None:
         params={"run_id": run_one_id, "format": "csv"},
     )
     assert csv_response.status_code == 200
-    assert "contacts.csv" in csv_response.headers["content-disposition"]
+    expected_contacts = f"Контакты_{date.today():%d_%m_%Y}.csv"
+    assert f"filename*=UTF-8''{quote(expected_contacts)}" in csv_response.headers[
+        "content-disposition"
+    ]
     csv_text = csv_response.content.decode("utf-8-sig")
     header_line = csv_text.splitlines()[0]
     assert header_line.startswith("ID,E-mail,Телефон,Компания,Источник,Контекст")
@@ -2665,6 +2669,60 @@ async def test_mailing_preview_html(api_env: ApiEnv) -> None:
 
     missing = await env.client.get(f"{API}/mailings/99999/preview", headers=headers)
     assert missing.status_code == 404
+
+
+async def test_mailings_export_xlsx(api_env: ApiEnv) -> None:
+    from io import BytesIO
+
+    from openpyxl import load_workbook
+
+    env = api_env
+    headers = await auth_headers(env)
+    assert (await env.client.get(f"{API}/mailings/export")).status_code == 401
+
+    for title in ("Бета", "Альфа"):
+        created = await env.client.post(
+            f"{API}/mailings",
+            headers=headers,
+            json={
+                "title": title,
+                "subject": f"Тема {title}",
+                "emails": ["klavrenuk@yandex.ru"],
+                "action": "draft",
+            },
+        )
+        assert created.status_code == 201, created.text
+
+    exported = await env.client.get(
+        f"{API}/mailings/export",
+        headers=headers,
+        params={"format": "xlsx", "sort_by": "title", "sort_order": "asc"},
+    )
+    assert exported.status_code == 200, exported.text
+    assert f'filename="mailings_{date.today():%d_%m_%Y}.xlsx"' in exported.headers[
+        "content-disposition"
+    ]
+    expected_mailings = f"Рассылки_{date.today():%d_%m_%Y}.xlsx"
+    assert f"filename*=UTF-8''{quote(expected_mailings)}" in exported.headers[
+        "content-disposition"
+    ]
+    workbook = load_workbook(BytesIO(exported.content))
+    rows = list(workbook.active.values)
+    assert rows[0][:4] == ("ID", "Название", "Заголовок", "Статус")
+    assert [row[1] for row in rows[1:]] == ["Альфа", "Бета"]
+    assert rows[1][3] == "Черновик"
+
+    csv_export = await env.client.get(
+        f"{API}/mailings/export",
+        headers=headers,
+        params={"format": "csv", "status": "draft"},
+    )
+    assert csv_export.status_code == 200
+    assert f'filename="mailings_{date.today():%d_%m_%Y}.csv"' in csv_export.headers[
+        "content-disposition"
+    ]
+    csv_text = csv_export.content.decode("utf-8-sig")
+    assert "Альфа" in csv_text and "Черновик" in csv_text
 
 
 async def test_items_sorting_by_all_fields(api_env: ApiEnv) -> None:

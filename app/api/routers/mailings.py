@@ -20,6 +20,7 @@ from app.schemas.mailing import (
     MailingPreviewResponse,
     MailingResponse,
 )
+from app.services.export_service import ExportService, export_content_disposition
 from app.services.mailing_service import (
     MailingConflictError,
     MailingDeliveryError,
@@ -188,6 +189,48 @@ async def create_mailing(
             detail=f"Не удалось отправить письмо через Битрикс24: {exc}",
         ) from exc
     return MailingDetailResponse.model_validate(mailing)
+
+
+@router.get("/export")
+async def export_mailings(
+    q: str | None = Query(None),
+    status_filter: str | None = Query(None, alias="status"),
+    content: Literal["products", "companies", "both"] | None = Query(None),
+    created_by: str | None = Query(None),
+    date_from: date | None = Query(None),
+    date_to: date | None = Query(None),
+    sort_by: Literal[
+        "created_at",
+        "id",
+        "title",
+        "status",
+        "created_by",
+        "sent_count",
+        "recipients_count",
+    ] = Query("created_at"),
+    sort_order: Literal["asc", "desc"] = Query("desc"),
+    format: str = Query("xlsx", pattern="^(csv|xlsx)$"),
+    session: AsyncSession = Depends(get_session),
+    _: User = Depends(get_current_user),
+) -> Response:
+    payload, filename, media_type = await ExportService(session).build_mailings(
+        format,
+        q=q,
+        status=status_filter,
+        content=content,
+        created_by=created_by,
+        date_from=date_from,
+        date_to=date_to,
+        sort_by=sort_by,
+        sort_order=sort_order,
+    )
+    return Response(
+        content=payload,
+        media_type=media_type,
+        headers={
+            "Content-Disposition": export_content_disposition(filename, "mailings")
+        },
+    )
 
 
 @router.get("/{mailing_id}/preview", response_model=MailingPreviewResponse)

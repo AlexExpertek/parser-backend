@@ -9,7 +9,7 @@ from app.parser.config import SourceAuthConfig
 class SourcePayload(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True)
 
-    key: str = Field(min_length=1, max_length=100)
+    key: str | None = Field(default=None, min_length=1, max_length=100)
     name: str = Field(min_length=1, max_length=255)
     base_url: str = Field(min_length=1)
     start_urls: list[str] = Field(default_factory=list)
@@ -28,11 +28,13 @@ class SourcePayload(BaseModel):
     @field_validator("key", mode="before")
     @classmethod
     def normalize_key(cls, value: Any) -> Any:
+        if value is None:
+            return None
         if not isinstance(value, str):
             return value
         normalized = value.strip().lower()
         if not normalized:
-            return normalized
+            return None
         if len(normalized) > 100 or not all(
             char.isascii() and (char.islower() or char.isdigit() or char in "-_")
             for char in normalized

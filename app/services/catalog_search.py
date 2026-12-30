@@ -1,0 +1,360 @@
+import asyncio
+import gzip
+import re
+from collections.abc import Iterable
+from typing import Any
+from urllib.parse import urlsplit
+
+import httpx
+from bs4 import BeautifulSoup
+
+from app.parser.normalize import clean_text
+from app.services.checko import normalize_website, website_domain
+from app.services.site_parsing import (
+    EXCLUDED_SITE_HOSTS,
+    emails_from_soup,
+    phones_from_soup,
+    search_group,
+)
+
+PRODUCTCENTER_BASE = "https://productcenter.ru"
+PROIZVODITEL_BASE = "https://xn--b1aedfedwrdfl5a6k.xn--p1ai"
+MAX_CATALOG_COMPANIES = 50
+
+_TRANSLIT: dict[str, str] = {
+    "а": "a",
+    "б": "b",
+    "в": "v",
+    "г": "g",
+    "д": "d",
+    "е": "(?:e|ie)",
+    "ё": "(?:e|io)",
+    "ж": "zh",
+    "з": "z",
+    "и": "i",
+    "й": "(?:i|y)",
+    "к": "k",
+    "л": "l",
+    "м": "m",
+    "н": "n",
+    "о": "o",
+    "п": "p",
+    "р": "r",
+    "с": "s",
+    "т": "t",
+    "у": "u",
+    "ф": "f",
+    "х": "kh",
+    "ц": "ts",
+    "ч": "ch",
+    "ш": "sh",
+    "щ": "shch",
+    "ъ": "",
+    "ы": "(?:y|yi)",
+    "ь": "",
+    "э": "e",
+    "ю": "(?:iu|yu)",
+    "я": "(?:ia|ya)",
+}
+
+class CatalogSearchError(RuntimeError):
+    pass
+
+
+def normalize_keywords(keywords: Iterable[str]) -> list[str]:
+    result: list[str] = []
+    seen: set[str] = set()
+    for keyword in keywords:
+        value = str(keyword).strip().lower()
+        if value and value not in seen:
+            seen.add(value)
+            result.append(value)
+    return result
+
+
+def _word_slug_pattern(word: str) -> str:
+    variants: list[str] = []
+    max_trim = min(3, max(0, len(word) - 3))
+    for trim in range(0, max_trim + 1):
+        stem = word[: len(word) - trim] if trim else word
+        if len(stem) < 3:
+            continue
+        piece = "".join(_TRANSLIT.get(char, re.escape(char)) for char in stem)
+        if piece not in variants:
+            variants.append(piece)
+    if not variants:
+        return re.escape(word)
+    return f"(?:{'|'.join(variants)})[a-z]*"
+
+
+def _keyword_patterns(keywords: Iterable[str]) -> list[re.Pattern[str]]:
+    patterns: list[re.Pattern[str]] = []
+    for keyword in keywords:
+        words = re.findall(r"[A-Za-zА-Яа-яЁё0-9]+", keyword.casefold())
+        if not words:
+            continue
+        parts: list[str] = []
+        for word in words:
+            parts.append(_word_slug_pattern(word))
+        patterns.append(re.compile(r"[-_/]*".join(parts), re.IGNORECASE))
+    return patterns
+
+
+def _external_website(soup: BeautifulSoup, page_url: str) -> str | None:
+    page_host = urlsplit(page_url).hostname or ""
+    for anchor in soup.find_all("a", href=True):
+        href = str(anchor.get("href")).strip()
+        if not href.startswith(("http://", "https://")):
+            continue
+        host = (urlsplit(href).hostname or "").lower().removeprefix("www.")
+        if not host or host == page_host:
+            continue
+        if host in {"xn--b1aedfedwrdfl5a6k.xn--p1ai"} or "productcenter.ru" in host:
+            continue
+        if any(
+            host == excluded or host.endswith(f".{excluded}")
+            for excluded in EXCLUDED_SITE_HOSTS
+        ):
+            continue
+        return normalize_website(href)
+    return None
+
+
+async def _fetch_sitemap_text(client: httpx.AsyncClient, url: str) -> str:
+    try:
+        response = await client.get(url)
+        response.raise_for_status()
+    except httpx.HTTPError as exc:
+        raise CatalogSearchError(f"Не удалось загрузить sitemap {url}: {exc}") from exc
+    data = response.content
+    if data[:2] == b"\x1f\x8b":
+        try:
+            data = gzip.decompress(data)
+        except OSError as exc:
+            raise CatalogSearchError(f"Не удалось распаковать sitemap {url}") from exc
+    return data.decode("utf-8", errors="ignore")
+
+
+async def _gather_limited(
+    coros: list[Any], limit: int = 5
+) -> list[Any]:
+    semaphore = asyncio.Semaphore(max(1, limit))
+
+    async def run_coro(coro: Any) -> Any:
+        async with semaphore:
+            try:
+                return await coro
+            except Exception:
+                return None
+
+    return list(await asyncio.gather(*(run_coro(coro) for coro in coros)))
+
+
+def _match_keywords(url: str, patterns: list[re.Pattern[str]]) -> bool:
+    path = urlsplit(url).path
+    return any(pattern.search(path) for pattern in patterns)
+
+
+async def _parse_productcenter_card(
+    client: httpx.AsyncClient, url: str
+) -> dict[str, Any] | None:
+    try:
+        response = await client.get(url)
+        if response.status_code >= 400:
+            return None
+    except httpx.HTTPError:
+        return None
+    soup = BeautifulSoup(response.text, "lxml")
+    h1 = soup.find("h1")
+    name = clean_text(h1.get_text(" ")) if h1 is not None else ""
+    if not name and soup.title is not None:
+        name = clean_text(soup.title.get_text(" "))
+    if not name:
+        return None
+    text = clean_text(soup.get_text(" ", strip=True))
+    title = clean_text(soup.title.get_text(" ")) if soup.title is not None else ""
+
+    website = None
+    site_match = re.search(
+        r"Официальный сайт[:\s]+(?:https?://)?([a-z0-9][a-z0-9.-]+\.[a-z]{2,})",
+        text,
+        re.IGNORECASE,
+    )
+    if site_match is None:
+        site_match = re.search(
+            r"сайт[:\s]+(?:https?://)?([a-z0-9][a-z0-9.-]+\.[a-z]{2,})",
+            text,
+            re.IGNORECASE,
+        )
+    if site_match:
+        website = normalize_website(site_match.group(1))
+    if website is None:
+        website = _external_website(soup, url)
+
+    city = None
+    city_match = re.search(r"г\.\s*([^,.<]+)", title)
+    if city_match:
+        city = clean_text(city_match.group(1)) or None
+
+    segment = urlsplit(url).path.strip("/").split("/")
+    external_id = segment[1] if len(segment) > 1 else url
+    emails = emails_from_soup(soup)
+    phones = phones_from_soup(soup, text)
+    inn = search_group(r"ИНН[:\s]*(\d{10,12})", text)
+    ogrn = search_group(r"ОГРН[:\s]*(\d{13,15})", text)
+    return {
+        "inn": inn,
+        "ogrn": ogrn,
+        "name": name[:500],
+        "full_name": name,
+        "status": None,
+        "okved_main": None,
+        "okved_codes": [],
+        "region": None,
+        "region_code": None,
+        "city": city[:255] if city else None,
+        "address": None,
+        "website": website,
+        "website_domain": website_domain(website),
+        "emails": emails,
+        "phones": phones,
+        "origin": {
+            "provider": "productcenter",
+            "external_id": external_id,
+            "url": url,
+        },
+    }
+
+
+async def search_productcenter(
+    client: httpx.AsyncClient,
+    keywords: Iterable[str],
+    *,
+    max_companies: int = MAX_CATALOG_COMPANIES,
+) -> list[dict[str, Any]]:
+    patterns = _keyword_patterns(keywords)
+    if not patterns:
+        return []
+    sitemap_url = f"{PRODUCTCENTER_BASE}/sitemaps/sitemap-producers.xml.gz"
+    text = await _fetch_sitemap_text(client, sitemap_url)
+    locs = re.findall(r"<loc>([^<]+)</loc>", text)
+    producer_urls: list[str] = []
+    seen: set[str] = set()
+    for loc in locs:
+        path = urlsplit(loc).path
+        if not re.match(r"^/producers/\d+/[^/]+/?$", path):
+            continue
+        if not _match_keywords(loc, patterns):
+            continue
+        if loc not in seen:
+            seen.add(loc)
+            producer_urls.append(loc)
+    producer_urls = producer_urls[:max_companies]
+    results = await _gather_limited(
+        [_parse_productcenter_card(client, url) for url in producer_urls]
+    )
+    return [item for item in results if isinstance(item, dict)]
+
+
+async def _parse_proizvoditel_card(
+    client: httpx.AsyncClient, url: str
+) -> dict[str, Any] | None:
+    try:
+        response = await client.get(url)
+        if response.status_code >= 400:
+            return None
+    except httpx.HTTPError:
+        return None
+    soup = BeautifulSoup(response.text, "lxml")
+    h1 = soup.find("h1")
+    name = clean_text(h1.get_text(" ")) if h1 is not None else ""
+    if not name and soup.title is not None:
+        name = clean_text(soup.title.get_text(" ").split(":", 1)[0])
+    if not name:
+        return None
+    text = clean_text(soup.get_text(" ", strip=True))
+    title = clean_text(soup.title.get_text(" ")) if soup.title is not None else ""
+    city = None
+    city_match = re.match(r"^[^,]+,\s*([^:]+):", title)
+    if city_match:
+        city = clean_text(city_match.group(1)) or None
+
+    slug = urlsplit(url).path.rstrip("/").split("/")[-1]
+    website = _external_website(soup, url)
+    emails = emails_from_soup(soup)
+    phones = phones_from_soup(soup, text)
+    inn = search_group(r"ИНН[:\s]*(\d{10,12})", text)
+    ogrn = search_group(r"ОГРН[:\s]*(\d{13,15})", text)
+    return {
+        "inn": inn,
+        "ogrn": ogrn,
+        "name": name[:500],
+        "full_name": name,
+        "status": None,
+        "okved_main": None,
+        "okved_codes": [],
+        "region": None,
+        "region_code": None,
+        "city": city[:255] if city else None,
+        "address": None,
+        "website": website,
+        "website_domain": website_domain(website),
+        "emails": emails,
+        "phones": phones,
+        "origin": {
+            "provider": "proizvoditel_rf",
+            "external_id": slug,
+            "url": url,
+        },
+    }
+
+
+async def search_proizvoditel_rf(
+    client: httpx.AsyncClient,
+    keywords: Iterable[str],
+    *,
+    max_companies: int = MAX_CATALOG_COMPANIES,
+) -> list[dict[str, Any]]:
+    patterns = _keyword_patterns(keywords)
+    if not patterns:
+        return []
+    index_url = f"{PROIZVODITEL_BASE}/sitemap.xml"
+    index_text = await _fetch_sitemap_text(client, index_url)
+    page_urls = re.findall(r"<loc>([^<]+)</loc>", index_text)
+    nested_pages = [
+        url for url in page_urls if f"{PROIZVODITEL_BASE}/sitemap.xml?page=" in url
+    ]
+
+    async def fetch_locs(url: str) -> list[str]:
+        try:
+            content = await _fetch_sitemap_text(client, url)
+        except CatalogSearchError:
+            return []
+        return re.findall(r"<loc>([^<]+)</loc>", content)
+
+    page_results = await _gather_limited(
+        [fetch_locs(url) for url in nested_pages], limit=4
+    )
+    locs: list[str] = []
+    for item in page_results:
+        if isinstance(item, list):
+            locs.extend(item)
+    if not locs:
+        locs = page_urls
+
+    producer_urls: list[str] = []
+    seen: set[str] = set()
+    for loc in locs:
+        path = urlsplit(loc).path
+        if not path.startswith("/producer/"):
+            continue
+        if not _match_keywords(loc, patterns):
+            continue
+        if loc not in seen:
+            seen.add(loc)
+            producer_urls.append(loc)
+    producer_urls = producer_urls[:max_companies]
+    results = await _gather_limited(
+        [_parse_proizvoditel_card(client, url) for url in producer_urls], limit=5
+    )
+    return [item for item in results if isinstance(item, dict)]

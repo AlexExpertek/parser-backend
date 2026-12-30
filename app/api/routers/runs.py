@@ -1,3 +1,5 @@
+from typing import Literal
+
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -9,7 +11,7 @@ from app.db.session import get_session
 from app.repositories.items import ItemRepository
 from app.repositories.logs import LogRepository
 from app.repositories.runs import RunRepository
-from app.schemas.item import ItemListResponse, ItemResponse
+from app.schemas.item import ItemListResponse, ItemResponse, ItemSortField
 from app.schemas.run import (
     RunCreateRequest,
     RunListResponse,
@@ -36,6 +38,13 @@ async def create_run(
         return await service.create_run(
             trigger="manual",
             source_keys=payload.source_keys if payload else None,
+            search_config=payload.search_config if payload else None,
+            kind=payload.kind if payload else "crawl",
+            company_search=(
+                payload.company_search.model_dump()
+                if payload and payload.company_search
+                else None
+            ),
         )
     except EnqueueError as exc:
         raise HTTPException(
@@ -109,6 +118,9 @@ async def get_run_items(
     run_id: int,
     source_id: int | None = Query(None),
     q: str | None = Query(None),
+    industry_id: int | None = Query(None),
+    sort_by: ItemSortField | None = Query(None),
+    sort_order: Literal["asc", "desc"] = Query("desc"),
     limit: int = Query(50, ge=1, le=500),
     offset: int = Query(0, ge=0),
     session: AsyncSession = Depends(get_session),
@@ -120,6 +132,9 @@ async def get_run_items(
         run_id=run_id,
         source_id=source_id,
         q=q,
+        industry_id=industry_id,
+        sort_by=sort_by,
+        sort_order=sort_order,
         limit=limit,
         offset=offset,
     )

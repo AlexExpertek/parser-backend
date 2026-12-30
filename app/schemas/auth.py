@@ -4,6 +4,7 @@ from pydantic import BaseModel, ConfigDict
 class LoginRequest(BaseModel):
     username: str
     password: str
+    remember: bool = False
 
 
 class TokenResponse(BaseModel):
@@ -16,3 +17,4 @@ class UserResponse(BaseModel):
 
     id: int
     username: str
+    role: str

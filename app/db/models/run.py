@@ -13,6 +13,9 @@ class CrawlRun(Base):
     __tablename__ = "crawl_runs"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    kind: Mapped[str] = mapped_column(
+        String(30), default="crawl", server_default=text("'crawl'"), nullable=False
+    )
     status: Mapped[str] = mapped_column(String(20), default="queued", index=True, nullable=False)
     trigger: Mapped[str] = mapped_column(String(20), default="manual", nullable=False)
     cancel_requested: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)

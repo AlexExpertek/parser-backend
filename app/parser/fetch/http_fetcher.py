@@ -1,4 +1,5 @@
 import asyncio
+from typing import Any
 
 import httpx
 
@@ -52,6 +53,40 @@ class HttpFetcher:
             )
 
         raise FetchError(f"Failed to fetch {url}: {last_error or 'retry status'}")
+
+    def load_cookies(self, cookies: list[dict[str, Any]]) -> None:
+        for cookie in cookies:
+            name = str(cookie.get("name") or "")
+            value = cookie.get("value")
+            if not name or value is None:
+                continue
+            domain = str(cookie.get("domain") or "")
+            path = str(cookie.get("path") or "/")
+            try:
+                if domain:
+                    self._client.cookies.set(name, str(value), domain=domain, path=path)
+                else:
+                    self._client.cookies.set(name, str(value), path=path)
+            except Exception:
+                continue
+
+    def export_cookies(self) -> list[dict[str, Any]]:
+        result: list[dict[str, Any]] = []
+        for cookie in self._client.cookies.jar:
+            result.append(
+                {
+                    "name": cookie.name,
+                    "value": cookie.value,
+                    "domain": cookie.domain,
+                    "path": cookie.path,
+                    "secure": bool(cookie.secure),
+                    "expires": cookie.expires,
+                }
+            )
+        return result
+
+    def clear_cookies(self) -> None:
+        self._client.cookies.clear()
 
     async def close(self) -> None:
         await self._client.aclose()

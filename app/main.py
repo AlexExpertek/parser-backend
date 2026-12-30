@@ -12,8 +12,9 @@ from app.core.config import get_settings
 from app.core.logging import setup_logging
 from app.core.queue import arq_redis_settings
 from app.db.session import get_engine, get_session_factory
-from app.services.auth_service import bootstrap_admin
-from app.services.run_service import sync_sources_from_config
+from app.services.auth_service import bootstrap_users
+from app.services.run_service import seed_sources_from_config
+from app.services.search_settings_service import SearchSettingsService
 from app.ws.router import router as ws_router
 
 logger = logging.getLogger(__name__)
@@ -32,9 +33,10 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         logger.exception("Redis queue is unavailable at startup")
 
     try:
-        await bootstrap_admin(get_session_factory(), settings)
+        await bootstrap_users(get_session_factory(), settings)
         async with get_session_factory()() as session:
-            await sync_sources_from_config(session, settings)
+            await seed_sources_from_config(session, settings)
+            await SearchSettingsService(session, settings).ensure_active()
     except Exception:
         logger.exception("Startup bootstrap failed; check PostgreSQL and migrations")
 

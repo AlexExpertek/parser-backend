@@ -15,8 +15,13 @@ class UserRepository:
     async def get_by_id(self, user_id: int) -> User | None:
         return await self.session.get(User, user_id)
 
-    async def create(self, username: str, password_hash: str) -> User:
-        user = User(username=username, password_hash=password_hash)
+    async def create(
+        self,
+        username: str,
+        password_hash: str,
+        role: str = "admin",
+    ) -> User:
+        user = User(username=username, password_hash=password_hash, role=role)
         self.session.add(user)
         await self.session.commit()
         await self.session.refresh(user)

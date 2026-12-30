@@ -23,6 +23,9 @@ data/
 *.sqlite3
 *.db
 
+# Logs
+*.log
+
 # IDE / OS
 .idea/
 .vscode/
